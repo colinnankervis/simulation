@@ -1,0 +1,9 @@
+# Installed as /etc/gamed/simulation.cnf, mode 0400, owner sim.
+# The simulation logging thread reads this when it has a row to write.
+# The account is gamed_sim. Replace the password.
+
+[client]
+host=localhost
+socket=/run/mysqld/mysqld.sock
+user=gamed_sim
+password=replace-me
