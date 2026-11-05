@@ -5,7 +5,7 @@ The simulation runs the game engine. The master spawns it as one
 half of a pair. The other half is the communication daemon. It has
 no public port. It does not talk to the communication daemon by
 socket. It does not detach, and it does not spawn further daemons.
-A line on stderr starts with the local time and `simulation:`.
+A line on stderr starts with the local time, `simulation`, and the catalog config name from the `--config` file stem: `simulation testgame5:`. The name is absent until that path is accepted.
 When the master is writing `/var/log/gamed`, this process's stdout
 and stderr are `simulation.<host_id>.<game_id>.log` in that
 directory. host_id comes from the topology file. game_id is the
