@@ -99,6 +99,7 @@ static uint32_t log_count;
 static uint64_t drop_count;
 static uint64_t drops_reported;
 static uint64_t last_tick;
+static uint64_t last_gen;
 static uint64_t last_world;
 static int log_closing;
 static int job_active;
@@ -135,6 +136,7 @@ static void enqueue_event(const struct sim_event *ev)
 	log_q[(log_head + log_count) % SIM_LOG_CAP] = row;
 	log_count++;
 	last_tick = row.sim_tick;
+	last_gen = row.generation;
 	last_world = row.world_version;
 	pthread_cond_signal(&log_cv);
 	pthread_mutex_unlock(&log_mu);
@@ -153,6 +155,7 @@ static void enqueue_stop(void)
 		return;
 	log_closing = 1;
 	ev.sim_tick = last_tick;
+	ev.generation = last_gen;
 	ev.world_version = last_world;
 	ev.rank = (uint8_t)sim_event_rank(ev.kind);
 	if (log_count >= SIM_LOG_CAP)
@@ -161,6 +164,7 @@ static void enqueue_stop(void)
 		log_q[(log_head + log_count) % SIM_LOG_CAP] = ev;
 		log_count++;
 		last_tick = ev.sim_tick;
+		last_gen = ev.generation;
 		last_world = ev.world_version;
 	}
 	pthread_cond_signal(&log_cv);
@@ -179,10 +183,10 @@ static void enqueue_world_start(void)
 	const char *detail;
 
 	ruleset5_clock(&tick, &gen, &world);
-	(void)gen;
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_WORLD_START;
 	ev.sim_tick = tick;
+	ev.generation = gen;
 	ev.world_version = world;
 	detail = trace_config ? "trace_on" : "trace_off";
 	if (snprintf(ev.detail, sizeof ev.detail, "%s", detail) > 0)
@@ -812,6 +816,7 @@ static int take_job(void)
 		struct sim_event ev = log_q[log_head];
 
 		last_tick = ev.sim_tick;
+		last_gen = ev.generation;
 		last_world = ev.world_version;
 		arm_job(&ev, 1);
 		return 1;
@@ -823,6 +828,7 @@ static int take_job(void)
 		memset(&ev, 0, sizeof ev);
 		ev.kind = (uint16_t)SIM_EVENT_LOG_DROP;
 		ev.sim_tick = last_tick;
+		ev.generation = last_gen;
 		ev.world_version = last_world;
 		n = snprintf(ev.detail, sizeof ev.detail, "%llu",
 			     (unsigned long long)drop_count);
@@ -946,7 +952,7 @@ static int bind_str(MYSQL_BIND *b, const char *text, unsigned long *length, char
 static int insert_high(MYSQL *db, const struct sim_event *ev)
 {
 	MYSQL_STMT *st;
-	MYSQL_BIND bind[8];
+	MYSQL_BIND bind[9];
 	char action[32];
 	char target[64];
 	char outcome[32];
@@ -959,14 +965,15 @@ static int insert_high(MYSQL *db, const struct sim_event *ev)
 	char target_null;
 	char kind_null;
 	uint64_t tick;
+	uint64_t generation;
 	uint64_t world;
 	uint64_t actor;
 	uint32_t target_kind;
 	int have_target;
 	static const char *sql_fmt =
 		"INSERT INTO `%s`.simulation_log "
-		"(sim_tick, world_version, event_kind, actor_user_id, action, target, target_kind, outcome) "
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+		"(sim_tick, generation, world_version, event_kind, actor_user_id, action, target, target_kind, outcome) "
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 	kind = sim_event_kind_name(ev->kind);
 	if (kind == NULL)
@@ -977,6 +984,7 @@ static int insert_high(MYSQL *db, const struct sim_event *ev)
 	high_fields(ev, action, sizeof action, target, sizeof target, &have_target, outcome,
 		    sizeof outcome);
 	tick = ev->sim_tick;
+	generation = ev->generation;
 	world = ev->world_version;
 	actor = ev->actor_id;
 	target_kind = ev->target_kind;
@@ -985,13 +993,14 @@ static int insert_high(MYSQL *db, const struct sim_event *ev)
 	kind_null = ev->have_target_kind ? 0 : 1;
 	memset(bind, 0, sizeof bind);
 	bind_u64(&bind[0], &tick, NULL);
-	bind_u64(&bind[1], &world, NULL);
-	bind_str(&bind[2], kind, &kind_len, NULL);
-	bind_u64(&bind[3], &actor, &actor_null);
-	bind_str(&bind[4], action, &action_len, NULL);
-	bind_str(&bind[5], target, &target_len, &target_null);
-	bind_u32(&bind[6], &target_kind, &kind_null);
-	bind_str(&bind[7], outcome, &outcome_len, NULL);
+	bind_u64(&bind[1], &generation, NULL);
+	bind_u64(&bind[2], &world, NULL);
+	bind_str(&bind[3], kind, &kind_len, NULL);
+	bind_u64(&bind[4], &actor, &actor_null);
+	bind_str(&bind[5], action, &action_len, NULL);
+	bind_str(&bind[6], target, &target_len, &target_null);
+	bind_u32(&bind[7], &target_kind, &kind_null);
+	bind_str(&bind[8], outcome, &outcome_len, NULL);
 	if (mysql_stmt_bind_param(st, bind) != 0 || mysql_stmt_execute(st) != 0) {
 		note("log: %s\n", mysql_stmt_error(st));
 		return -1;
@@ -1002,7 +1011,7 @@ static int insert_high(MYSQL *db, const struct sim_event *ev)
 static int insert_trace(MYSQL *db, const struct sim_event *ev)
 {
 	MYSQL_STMT *st;
-	MYSQL_BIND bind[12];
+	MYSQL_BIND bind[13];
 	const char *kind;
 	unsigned long kind_len;
 	unsigned long old_len;
@@ -1017,6 +1026,7 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	char new_null;
 	char detail_null;
 	uint64_t tick;
+	uint64_t generation;
 	uint64_t world;
 	uint64_t actor;
 	uint64_t target;
@@ -1026,9 +1036,9 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	unsigned char rank;
 	static const char *sql_fmt =
 		"INSERT INTO `%s`.simulation_trace "
-		"(sim_tick, world_version, event_kind, actor_id, target_id, target_kind, action_id, "
+		"(sim_tick, generation, world_version, event_kind, actor_id, target_id, target_kind, action_id, "
 		"entity_id, old_value, new_value, detail, log_rank) "
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 	kind = sim_event_kind_name(ev->kind);
 	rank = (unsigned char)sim_event_rank(ev->kind);
@@ -1038,6 +1048,7 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	if (st == NULL)
 		return -1;
 	tick = ev->sim_tick;
+	generation = ev->generation;
 	world = ev->world_version;
 	actor = ev->actor_id;
 	target = ev->target_id;
@@ -1054,24 +1065,25 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	detail_null = ev->have_detail ? 0 : 1;
 	memset(bind, 0, sizeof bind);
 	bind_u64(&bind[0], &tick, NULL);
-	bind_u64(&bind[1], &world, NULL);
-	bind_str(&bind[2], kind, &kind_len, NULL);
-	bind_u64(&bind[3], &actor, &actor_null);
-	bind_u64(&bind[4], &target, &target_null);
-	bind_u32(&bind[5], &target_kind, &kind_null);
-	memset(&bind[6], 0, sizeof bind[6]);
-	bind[6].buffer_type = MYSQL_TYPE_SHORT;
-	bind[6].buffer = &action;
-	bind[6].is_unsigned = 1;
-	bind[6].is_null = &action_null;
-	bind_u64(&bind[7], &entity, &entity_null);
-	bind_str(&bind[8], ev->old_value, &old_len, &old_null);
-	bind_str(&bind[9], ev->new_value, &new_len, &new_null);
-	bind_str(&bind[10], ev->detail, &detail_len, &detail_null);
-	memset(&bind[11], 0, sizeof bind[11]);
-	bind[11].buffer_type = MYSQL_TYPE_TINY;
-	bind[11].buffer = &rank;
-	bind[11].is_unsigned = 1;
+	bind_u64(&bind[1], &generation, NULL);
+	bind_u64(&bind[2], &world, NULL);
+	bind_str(&bind[3], kind, &kind_len, NULL);
+	bind_u64(&bind[4], &actor, &actor_null);
+	bind_u64(&bind[5], &target, &target_null);
+	bind_u32(&bind[6], &target_kind, &kind_null);
+	memset(&bind[7], 0, sizeof bind[7]);
+	bind[7].buffer_type = MYSQL_TYPE_SHORT;
+	bind[7].buffer = &action;
+	bind[7].is_unsigned = 1;
+	bind[7].is_null = &action_null;
+	bind_u64(&bind[8], &entity, &entity_null);
+	bind_str(&bind[9], ev->old_value, &old_len, &old_null);
+	bind_str(&bind[10], ev->new_value, &new_len, &new_null);
+	bind_str(&bind[11], ev->detail, &detail_len, &detail_null);
+	memset(&bind[12], 0, sizeof bind[12]);
+	bind[12].buffer_type = MYSQL_TYPE_TINY;
+	bind[12].buffer = &rank;
+	bind[12].is_unsigned = 1;
 	if (mysql_stmt_bind_param(st, bind) != 0 || mysql_stmt_execute(st) != 0) {
 		note("log: %s\n", mysql_stmt_error(st));
 		return -1;
@@ -1259,6 +1271,9 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 	if (ruleset_state != NULL && active_ruleset != NULL && active_ruleset->apply != NULL) {
 		struct proto_action end;
 
+		if (region != NULL &&
+		    __atomic_exchange_n(&region->reserved1, 0u, __ATOMIC_ACQ_REL) != 0)
+			ruleset5_request_full();
 		memset(&end, 0, sizeof end);
 		active_ruleset->apply(ruleset_state, &end);
 	}
