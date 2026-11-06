@@ -99,7 +99,7 @@ static uint32_t log_count;
 static uint64_t drop_count;
 static uint64_t drops_reported;
 static uint64_t last_tick;
-static uint64_t last_gen;
+static uint64_t last_world;
 static int log_closing;
 static int job_active;
 static int filter_mode = SIM_TRACE_OFF;
@@ -135,7 +135,7 @@ static void enqueue_event(const struct sim_event *ev)
 	log_q[(log_head + log_count) % SIM_LOG_CAP] = row;
 	log_count++;
 	last_tick = row.sim_tick;
-	last_gen = row.world_version;
+	last_world = row.world_version;
 	pthread_cond_signal(&log_cv);
 	pthread_mutex_unlock(&log_mu);
 }
@@ -153,7 +153,7 @@ static void enqueue_stop(void)
 		return;
 	log_closing = 1;
 	ev.sim_tick = last_tick;
-	ev.world_version = last_gen;
+	ev.world_version = last_world;
 	ev.rank = (uint8_t)sim_event_rank(ev.kind);
 	if (log_count >= SIM_LOG_CAP)
 		drop_count++;
@@ -161,7 +161,7 @@ static void enqueue_stop(void)
 		log_q[(log_head + log_count) % SIM_LOG_CAP] = ev;
 		log_count++;
 		last_tick = ev.sim_tick;
-		last_gen = ev.world_version;
+		last_world = ev.world_version;
 	}
 	pthread_cond_signal(&log_cv);
 	pthread_mutex_unlock(&log_mu);
@@ -175,13 +175,15 @@ static void enqueue_world_start(void)
 	struct sim_event ev;
 	uint64_t tick = 0;
 	uint64_t gen = 0;
+	uint64_t world = 0;
 	const char *detail;
 
-	ruleset5_clock(&tick, &gen);
+	ruleset5_clock(&tick, &gen, &world);
+	(void)gen;
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_WORLD_START;
 	ev.sim_tick = tick;
-	ev.world_version = gen;
+	ev.world_version = world;
 	detail = trace_config ? "trace_on" : "trace_off";
 	if (snprintf(ev.detail, sizeof ev.detail, "%s", detail) > 0)
 		ev.have_detail = 1;
@@ -810,7 +812,7 @@ static int take_job(void)
 		struct sim_event ev = log_q[log_head];
 
 		last_tick = ev.sim_tick;
-		last_gen = ev.world_version;
+		last_world = ev.world_version;
 		arm_job(&ev, 1);
 		return 1;
 	}
@@ -821,7 +823,7 @@ static int take_job(void)
 		memset(&ev, 0, sizeof ev);
 		ev.kind = (uint16_t)SIM_EVENT_LOG_DROP;
 		ev.sim_tick = last_tick;
-		ev.world_version = last_gen;
+		ev.world_version = last_world;
 		n = snprintf(ev.detail, sizeof ev.detail, "%llu",
 			     (unsigned long long)drop_count);
 		if (n > 0 && (size_t)n < sizeof ev.detail)
@@ -957,7 +959,7 @@ static int insert_high(MYSQL *db, const struct sim_event *ev)
 	char target_null;
 	char kind_null;
 	uint64_t tick;
-	uint64_t generation;
+	uint64_t world;
 	uint64_t actor;
 	uint32_t target_kind;
 	int have_target;
@@ -975,7 +977,7 @@ static int insert_high(MYSQL *db, const struct sim_event *ev)
 	high_fields(ev, action, sizeof action, target, sizeof target, &have_target, outcome,
 		    sizeof outcome);
 	tick = ev->sim_tick;
-	generation = ev->world_version;
+	world = ev->world_version;
 	actor = ev->actor_id;
 	target_kind = ev->target_kind;
 	actor_null = ev->have_actor ? 0 : 1;
@@ -983,7 +985,7 @@ static int insert_high(MYSQL *db, const struct sim_event *ev)
 	kind_null = ev->have_target_kind ? 0 : 1;
 	memset(bind, 0, sizeof bind);
 	bind_u64(&bind[0], &tick, NULL);
-	bind_u64(&bind[1], &generation, NULL);
+	bind_u64(&bind[1], &world, NULL);
 	bind_str(&bind[2], kind, &kind_len, NULL);
 	bind_u64(&bind[3], &actor, &actor_null);
 	bind_str(&bind[4], action, &action_len, NULL);
@@ -1015,7 +1017,7 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	char new_null;
 	char detail_null;
 	uint64_t tick;
-	uint64_t generation;
+	uint64_t world;
 	uint64_t actor;
 	uint64_t target;
 	uint64_t entity;
@@ -1036,7 +1038,7 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	if (st == NULL)
 		return -1;
 	tick = ev->sim_tick;
-	generation = ev->world_version;
+	world = ev->world_version;
 	actor = ev->actor_id;
 	target = ev->target_id;
 	target_kind = ev->target_kind;
@@ -1052,7 +1054,7 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	detail_null = ev->have_detail ? 0 : 1;
 	memset(bind, 0, sizeof bind);
 	bind_u64(&bind[0], &tick, NULL);
-	bind_u64(&bind[1], &generation, NULL);
+	bind_u64(&bind[1], &world, NULL);
 	bind_str(&bind[2], kind, &kind_len, NULL);
 	bind_u64(&bind[3], &actor, &actor_null);
 	bind_u64(&bind[4], &target, &target_null);
