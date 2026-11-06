@@ -1225,8 +1225,10 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 			struct proto_control_session *session;
 			struct proto_action slot;
 			struct proto_enter entered;
+			struct proto_capability cap_annex;
 			struct proto_map_chunk *chunk;
 			int have_enter = 0;
+			int have_cap = 0;
 
 			if (local[s] == limit[s])
 				continue;
@@ -1238,6 +1240,10 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 				entered = session->enter;
 				have_enter = 1;
 			}
+			if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY) {
+				cap_annex = session->capability;
+				have_cap = 1;
+			}
 			pthread_mutex_unlock(&session->mu);
 			if (have_enter)
 				ruleset5_note_enter(&entered);
@@ -1245,8 +1251,12 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 				ruleset5_note_enter(NULL);
 			local[s]++;
 			chunk = ruleset_state;
-			if (chunk != NULL && map_stride > 0 && active_ruleset != NULL &&
-			    active_ruleset->apply != NULL) {
+			if (chunk != NULL && map_stride > 0 && have_cap) {
+				ruleset5_apply_capability(chunk, &slot, cap_annex.bytes,
+							  cap_annex.nbytes);
+				ruleset5_note_enter(NULL);
+			} else if (chunk != NULL && map_stride > 0 && active_ruleset != NULL &&
+				   active_ruleset->apply != NULL) {
 				active_ruleset->apply(chunk, &slot);
 				ruleset5_note_enter(NULL);
 			}
