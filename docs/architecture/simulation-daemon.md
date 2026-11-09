@@ -318,7 +318,10 @@ vital and identity columns, and appends `PROTO_RESULT_RELEASED`.
 Position, designation, name, and inventory stay. The remaining
 object is a non-agent. Communication ignores that result code:
 the socket stays up and no row is deleted. The view result is
-still forwarded to the matching observer.
+still forwarded to the matching observer. Unit death is not this
+hook. A body that carries a caste unit `actor_id` is removed by
+the destroy path and reported on that caste's system frame. See
+`agent-spawn.md`.
 
 ruleset5 reads `MAP5` and `OBJ5` itself. `MAP1` and `MAP2` are
 refused.

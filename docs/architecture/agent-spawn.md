@@ -1,34 +1,45 @@
 # Agent spawn and death (simulation)
 
-Companion to protocol `phase2a-family-protocol.md` and agent `phase3-roster-desire.md`.
+Companion to protocol `phase2a-family-protocol.md` and agent `phase2b-worker-demux.md`.
 
 ## Authority
 
-Simulation controls create and destroy of entities, including placement on the map. Bodies are ECS entities. A loaded script may have no body. The simulation does not create a body for an over-mind.
+The simulation creates and destroys unit entities, including where they stand. A loaded caste starts with zero bodies. Login does not `ENTER` for an agent key or a family key, and `spawn_location` on those rows does not place a unit. Player `ENTER` is unchanged.
 
-## On birth
+A caste row is a species. Creating one is a speciation event on the agenthost control channel. It is not this path and it writes no entity.
 
-Simulation assigns a fresh `actor_id` (1:1 with the new `entity_id`) and emits a frame payload containing:
+## spawnunit
 
-- `family_membership` — which family the body belongs to. This does not select the TCP connection.
-- `caste_id` — unique in that family. This selects the connection of the script that will own the body.
-- `caste_type` — the underlying script. The same `caste_type` may be running on more than one connection, with different `caste_id`s.
-- `actor_id`
-- location
-- `world_version` / `sim_tick`
+Until the simulation requests bodies itself, a game master emulates that request:
 
-Communication transmits the frame on the connection that presented that `caste_id` under that family. The worker's C layer adds the `actor_id` to that slot's roster before the first entity view. A `caste_id` with no live connection is an error back to the simulation. Errors from the worker are back-propagated the same way.
+```
+spawnunit <caste_id> <x> <y>
+```
 
-## On death
+`<caste_id>` is `caste.id`, the routing id, not the display ordinal. The command is a game-master action into the simulation. It does not go to the agenthost, does not insert a caste, does not open a connection, and does not write MySQL.
 
-Simulation emits a death/LEAVE payload for that `actor_id`. The worker drops that roster entry. The script stays loaded. An empty roster does not unload the script. Lisp drops the cognitive state for that body. The system frame remains.
+The simulation assigns a new entity id and a new `actor_id` that is 1:1 with it. That `actor_id` is not the session account. The body carries identity: the unit `actor_id`, the caste id, and the agent or family account. The cell uses the same enterable-cell rules as GM `CREATE`. The first test body is one unit designation with vitals and that identity. Deer (10) and hall (20) stay what `CREATE` plants.
 
-## Frames
+The cap is enforced by counting live bodies that carry this caste id. `none` creates nothing. `single` refuses a second body. `multi` accepts another `actor_id`. An unknown caste, or a caste whose script is not ready, creates nothing.
 
-The connection always has a system frame, including when the roster is empty. Entity frames exist for the `actor_id`s in the roster. Each live `actor_id` receives its own snapshots and deltas from its current location, on the connection `caste_id` selected.
+On success the simulation bumps `world_version`, writes `entity_created`, and emits one system-frame message to that caste before the first entity view of the body. Communication routes that message by caste id.
 
-## Logs
+## Death
 
-Birth, death, and notable world changes are written to the simulation log so the agenthost evolution thread can later extract fitness samples and culture facts. See historian `evolution-log.md`.
+GM `DESTROY` stays the editor action for a deer or a hall: one body on the named cell, that body and what it carries are removed, `world_version` bumps, `entity_destroyed` is written.
 
-No MySQL is consulted for live `actor_id`s or roster state.
+When the body carries a caste unit `actor_id`, that same removal is also the unit death. The simulation emits the death on that caste's system frame. The caste connection stays up. Other units of a `multi` caste stay. The last unit's death leaves the script loaded and leaves the caste row in place. A player body on the cell still names that account so communication can close the player's socket. `release_actor` is not this path. It leaves the body standing and strips the identity, and nothing in a tick calls it.
+
+## What the simulation does not store
+
+Unit `actor_id`s, roster size, and which script is loaded stay out of MySQL. The count of bodies for a caste is the ECS. The caste id on the body's identity is how a later death finds the system frame.
+
+## Acceptance
+
+- A missing caste, a script that is not ready, or a bad cell creates nothing.
+- A success writes `entity_created` and does not change `caste` or `worker_slot`.
+- The system frame carries the new `actor_id` before any entity view of that body.
+- `multi` accepts a second id. `single` refuses it. `none` refuses the first.
+- An agent loaded `multi` passes the same checks. That load is one connection.
+- Destroying one unit of a `multi` caste leaves the other unit and leaves the connection up.
+- Destroying the last unit leaves the script loaded.
