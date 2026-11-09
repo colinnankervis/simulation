@@ -258,12 +258,17 @@ minus, and no trailing bytes. A parse failure, a missing cell,
 water, mountain, or an occupied cell uses that same default, and
 the login still succeeds. The fallback does not log the string.
 A new body receives health 100, thirst 0, and hunger 0, plus an
-identity component. The kind is player, agent, or family from the
-annex. Any other kind plants a player, which is what an older
-caller that leaves the annex zero still does. Caste is empty in
-this cut. Script login does not `ENTER` and does not write
-`family_id`. `actor_id` is the wire account id when the
-annex supplies one, and otherwise the action's actor id. Create,
+identity component. The kind is player or agent from the annex.
+Any other annex kind, including 0 and `PROTO_IDENTITY_FAMILY`,
+plants a player. A stored identity whose kind is neither player
+nor agent is not loaded. `family_id` is written 0. `caste_id` on
+a player stays 0. A stored identity copies `caste_id` and does
+not copy `family_id`. Script
+login does not `ENTER`. A player `actor_id` is the wire account
+id when the annex supplies one, and otherwise the action's actor
+id. A unit is not planted by ENTER. `spawnunit` sets kind 40,
+identity kind agent, `actor_id` to `PROTO_UNIT_ACTOR_BASE` plus
+the object id, `caste_id`, and `owner_account`. Create,
 harvest, and meat do not set these bits. Deer never receives
 them. A second ENTER leaves that player where it is and refreshes
 the game-master bit. Stored vitals and identity on that body are
@@ -307,9 +312,11 @@ on this path.
 
 The published object record is 40 bytes. `agent_mark` is 1 when
 both components are present and 0 otherwise. A mark of 0 forces
-the three vital bytes and the object `actor_id` to 0. Kind,
-caste, and `family_id` stay off the wire object. The published
-image grows by 16 bytes on each of the 256 object slots.
+the three vital bytes, `actor_id`, and `caste_id` to 0. A mark
+of 1 carries the unit or player `actor_id` and `caste_id`.
+`family_id` stays off that 40-byte object. It remains in the
+56-byte identity record and is 0. The published image stride
+is unchanged.
 
 `release_actor` is not called from a tick or from an action. The
 test calls it. It removes the account-table entry and the account
