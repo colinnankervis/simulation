@@ -261,8 +261,8 @@ A new body receives health 100, thirst 0, and hunger 0, plus an
 identity component. The kind is player, agent, or family from the
 annex. Any other kind plants a player, which is what an older
 caller that leaves the annex zero still does. Caste is empty in
-this cut. `family_id` is 0 except on a family login, where it is
-the family table id. `actor_id` is the wire account id when the
+this cut. Script login does not `ENTER` and does not write
+`family_id`. `actor_id` is the wire account id when the
 annex supplies one, and otherwise the action's actor id. Create,
 harvest, and meat do not set these bits. Deer never receives
 them. A second ENTER leaves that player where it is and refreshes
