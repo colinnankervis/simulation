@@ -1259,6 +1259,15 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 				   active_ruleset->apply != NULL) {
 				active_ruleset->apply(chunk, &slot);
 				ruleset5_note_enter(NULL);
+				if (slot.action_id == (uint16_t)PROTO_ACTION_SCAN) {
+					struct proto_scan_text scan;
+
+					ruleset5_take_scan(&scan);
+					if (pthread_mutex_lock(&session->mu) == 0) {
+						session->scan = scan;
+						pthread_mutex_unlock(&session->mu);
+					}
+				}
 			}
 			applied_n++;
 			any = 1;
