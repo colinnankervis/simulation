@@ -18,7 +18,7 @@ PROTO_VIEW_MORE stays set until the final chunk of a multi-frame view.
 flush=off: the store under sim/<mapname>.str is read once at startup and never written. No flush thread.
 flush=on: the existing flush path writes the authoritative world map.
 
-Belief maps are not the simulation’s responsibility; communication (and later message) own them.
+Belief maps are not the simulation’s responsibility; communication (and later message) own them. ruleset5 `family_id` stays on the object record and is written 0. Remove it in the MAP6 pass, not in a ruleset5 edit. The `families/` belief path is the same leftover.
 
 ## Delta vs full
 
