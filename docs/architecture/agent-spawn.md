@@ -14,9 +14,10 @@ Until the simulation requests bodies itself, a game master emulates that request
 
 ```
 spawnunit <caste_id> <x> <y>
+spawnunit <display_name>
 ```
 
-`<caste_id>` is `caste.id`, the routing id, not the display ordinal and not the worker slot. The opcode is `PROTO_ACTION_SPAWNUNIT` (20). It is a game-master view command. Communication queues it only when a socket is registered for that caste, and it stamps `reserved1` with that socket's agent account. It does not go to the agenthost, does not insert a caste, does not open a connection, and does not write MySQL. The simulation does not open MariaDB. It trusts that stamp.
+`<caste_id>` is `caste.id`, the routing id, not the display ordinal and not the worker slot. The client resolves `<display_name>` and still sends `caste.id`. The opcode is `PROTO_ACTION_SPAWNUNIT` (20). It is a game-master view command. Communication queues it only when a socket is registered for that caste, and it stamps `reserved1` with that socket's agent account. It does not go to the agenthost, does not insert a caste, does not open a connection, and does not write MySQL. The simulation does not open MariaDB. It trusts that stamp.
 
 The object id comes from `next_id`, the same allocator deer and halls use. The unit `actor_id` is `PROTO_UNIT_ACTOR_BASE` (`1<<33`) plus that object id. It is not the session account. The body stores `caste_id` and `owner_account`. `owner_account` is not written into the player account arrays, and the unit is not `ECS_PLAYER`. Kind is `RULESET5_KIND_UNIT` (40), health 100, identity kind `PROTO_IDENTITY_AGENT`, `family_id` 0. The published object's `account_id` stays 0 and its `caste_id` is the caste id. The cell uses the same enterable-cell rule as GM `CREATE`. Deer (10) and hall (20) stay what `CREATE` plants.
 
