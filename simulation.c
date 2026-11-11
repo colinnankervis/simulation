@@ -1187,6 +1187,8 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 	uint32_t i;
 	uint32_t applied_n = 0;
 	uint32_t rr;
+	uint32_t seen_n = 0;
+	static uint64_t seen[PROTO_CONTROL_REGION_SESSION_CAP * PROTO_QUEUE_CAP];
 	int any = 0;
 
 	if (pthread_mutex_lock(&region->work_mu) != 0)
@@ -1240,18 +1242,53 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 				entered = session->enter;
 				have_enter = 1;
 			}
-			if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY) {
-				cap_annex = session->capability;
+			if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY &&
+			    slot.reserved1 < PROTO_ACTOR_CAP) {
+				cap_annex = session->capability[slot.reserved1];
 				have_cap = 1;
 			}
 			pthread_mutex_unlock(&session->mu);
+			{
+				uint32_t k;
+				int again = 0;
+				int tracked = slot.action_id != (uint16_t)PROTO_ACTION_ENTER &&
+					      slot.action_id != (uint16_t)PROTO_ACTION_LEAVE;
+
+				for (k = 0; k < seen_n; k++) {
+					if (seen[k] == slot.actor_id) {
+						again = 1;
+						break;
+					}
+				}
+				/* ENTER and LEAVE are posted by communication.
+				 * A leave still runs when this drain already
+				 * applied that account's command.
+				 */
+				if (tracked && again && slot.actor_id != 0) {
+					local[s]++;
+					chunk = ruleset_state;
+					if (chunk != NULL && map_stride > 0)
+						ruleset5_drop_duplicate(chunk, &slot);
+					applied_n++;
+					any = 1;
+					found = 1;
+					rr = (s + 1u) % PROTO_CONTROL_REGION_SESSION_CAP;
+					break;
+				}
+				if (tracked && slot.actor_id != 0 &&
+				    seen_n < (uint32_t)(sizeof seen / sizeof seen[0]))
+					seen[seen_n++] = slot.actor_id;
+			}
 			if (have_enter)
 				ruleset5_note_enter(&entered);
 			else
 				ruleset5_note_enter(NULL);
 			local[s]++;
 			chunk = ruleset_state;
-			if (chunk != NULL && map_stride > 0 && have_cap) {
+			if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY && !have_cap) {
+				if (chunk != NULL && map_stride > 0)
+					ruleset5_drop_duplicate(chunk, &slot);
+			} else if (chunk != NULL && map_stride > 0 && have_cap) {
 				ruleset5_apply_capability(chunk, &slot, cap_annex.bytes,
 							  cap_annex.nbytes);
 				ruleset5_note_enter(NULL);
