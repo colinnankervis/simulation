@@ -15,8 +15,11 @@ build:
 ../ruleset/build/libruleset5.a:
 	$(MAKE) -C ../ruleset build/libruleset5.a
 
-build/simulation: simulation.c ../ruleset/include/sim_event.h ../ruleset/build/libruleset5.a | build
-	$(CC) $(CFLAGS) $(MYSQL_CFLAGS) -o $@ simulation.c ../ruleset/build/libruleset5.a $(MYSQL_LIBS) -lpthread
+../ruleset/build/libruleset6.a:
+	$(MAKE) -C ../ruleset build/libruleset6.a
+
+build/simulation: simulation.c ../ruleset/include/sim_event.h ../ruleset/build/libruleset5.a ../ruleset/build/libruleset6.a | build
+	$(CC) $(CFLAGS) $(MYSQL_CFLAGS) -o $@ simulation.c ../ruleset/build/libruleset5.a ../ruleset/build/libruleset6.a $(MYSQL_LIBS) -lpthread
 
 clean:
 	rm -rf build

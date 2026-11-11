@@ -27,6 +27,7 @@
 #include "map/map.h"
 #include "region/region.h"
 #include "rulesets/ruleset5.h"
+#include "rulesets/ruleset6.h"
 #include "view/view.h"
 
 #include "sim_event.h"
@@ -182,7 +183,11 @@ static void enqueue_world_start(void)
 	uint64_t world = 0;
 	const char *detail;
 
-	ruleset5_clock(&tick, &gen, &world);
+	if (active_ruleset != NULL && active_ruleset->name != NULL &&
+	    strcmp(active_ruleset->name, "ruleset6") == 0)
+		ruleset6_clock(&tick, &gen, &world);
+	else
+		ruleset5_clock(&tick, &gen, &world);
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_WORLD_START;
 	ev.sim_tick = tick;
@@ -277,6 +282,7 @@ static void note_build(void)
 {
 	const struct sim_ruleset *linked[] = {
 		sim_ruleset5_export(),
+		sim_ruleset6_export(),
 	};
 	size_t i;
 
@@ -295,6 +301,12 @@ static void note_build(void)
 	note("PROTO_MAP5_VERSION %u\n", PROTO_MAP5_VERSION);
 	note_magic("PROTO_OBJ5_MAGIC", PROTO_OBJ5_MAGIC);
 	note("PROTO_OBJ5_VERSION %u\n", PROTO_OBJ5_VERSION);
+	note_magic("PROTO_STORE6_MAGIC", PROTO_STORE6_MAGIC);
+	note("PROTO_STORE6_VERSION %u\n", PROTO_STORE6_VERSION);
+	note_magic("PROTO_MAP6_MAGIC", PROTO_MAP6_MAGIC);
+	note("PROTO_MAP6_VERSION %u\n", PROTO_MAP6_VERSION);
+	note_magic("PROTO_OBJ6_MAGIC", PROTO_OBJ6_MAGIC);
+	note("PROTO_OBJ6_VERSION %u\n", PROTO_OBJ6_VERSION);
 	note("PROTO_MAP_VERSION %u\n", PROTO_MAP_VERSION);
 	note_magic("PROTO_VIEW_MAGIC", PROTO_VIEW_MAGIC);
 	note_magic("PROTO_QUEUE_MAGIC", PROTO_QUEUE_MAGIC);
@@ -317,11 +329,20 @@ static int ruleset_ok(const struct sim_ruleset *ruleset, const char *name)
 
 static const struct sim_ruleset *match_ruleset(const char *name)
 {
-	const struct sim_ruleset *ruleset = sim_ruleset5_export();
+	const struct sim_ruleset *ruleset6 = sim_ruleset6_export();
+	const struct sim_ruleset *ruleset5 = sim_ruleset5_export();
 
-	if (ruleset_ok(ruleset, name))
-		return ruleset;
+	if (ruleset_ok(ruleset6, name))
+		return ruleset6;
+	if (ruleset_ok(ruleset5, name))
+		return ruleset5;
 	return NULL;
+}
+
+static int using_ruleset6(void)
+{
+	return active_ruleset != NULL && active_ruleset->name != NULL &&
+	       strcmp(active_ruleset->name, "ruleset6") == 0;
 }
 
 static int write_full(int fd, const void *buf, size_t n)
@@ -574,10 +595,16 @@ static int publish_front(void)
 	pthread_mutex_unlock(&publish_mu);
 
 	if (control_region != NULL && published != NULL) {
-		const struct proto_map_chunk *chunk = published;
+		uint32_t magic = 0;
+		uint32_t flags = 0;
 		uint32_t bit = 0;
 
-		if ((chunk->flags & PROTO_MAP_PAUSED) != 0)
+		memcpy(&magic, published, sizeof magic);
+		if (magic == PROTO_MAP6_MAGIC)
+			flags = ((const struct proto_map6_chunk *)published)->flags;
+		else
+			flags = ((const struct proto_map_chunk *)published)->flags;
+		if ((flags & PROTO_MAP_PAUSED) != 0)
 			bit = 1u;
 		__atomic_store_n(&control_region->paused, bit, __ATOMIC_RELEASE);
 	}
@@ -1267,8 +1294,12 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 				if (tracked && again && slot.actor_id != 0) {
 					local[s]++;
 					chunk = ruleset_state;
-					if (chunk != NULL && map_stride > 0)
-						ruleset5_drop_duplicate(chunk, &slot);
+					if (chunk != NULL && map_stride > 0) {
+						if (using_ruleset6())
+							ruleset6_drop_duplicate(chunk, &slot);
+						else
+							ruleset5_drop_duplicate(chunk, &slot);
+					}
 					applied_n++;
 					any = 1;
 					found = 1;
@@ -1279,27 +1310,49 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 				    seen_n < (uint32_t)(sizeof seen / sizeof seen[0]))
 					seen[seen_n++] = slot.actor_id;
 			}
-			if (have_enter)
+			if (using_ruleset6()) {
+				if (have_enter)
+					ruleset6_note_enter(&entered);
+				else
+					ruleset6_note_enter(NULL);
+			} else if (have_enter)
 				ruleset5_note_enter(&entered);
 			else
 				ruleset5_note_enter(NULL);
 			local[s]++;
 			chunk = ruleset_state;
 			if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY && !have_cap) {
-				if (chunk != NULL && map_stride > 0)
-					ruleset5_drop_duplicate(chunk, &slot);
+				if (chunk != NULL && map_stride > 0) {
+					if (using_ruleset6())
+						ruleset6_drop_duplicate(chunk, &slot);
+					else
+						ruleset5_drop_duplicate(chunk, &slot);
+				}
 			} else if (chunk != NULL && map_stride > 0 && have_cap) {
-				ruleset5_apply_capability(chunk, &slot, cap_annex.bytes,
-							  cap_annex.nbytes);
-				ruleset5_note_enter(NULL);
+				if (using_ruleset6())
+					ruleset6_apply_capability(chunk, &slot, cap_annex.bytes,
+								  cap_annex.nbytes);
+				else
+					ruleset5_apply_capability(chunk, &slot, cap_annex.bytes,
+								  cap_annex.nbytes);
+				if (using_ruleset6())
+					ruleset6_note_enter(NULL);
+				else
+					ruleset5_note_enter(NULL);
 			} else if (chunk != NULL && map_stride > 0 && active_ruleset != NULL &&
 				   active_ruleset->apply != NULL) {
 				active_ruleset->apply(chunk, &slot);
-				ruleset5_note_enter(NULL);
+				if (using_ruleset6())
+					ruleset6_note_enter(NULL);
+				else
+					ruleset5_note_enter(NULL);
 				if (slot.action_id == (uint16_t)PROTO_ACTION_SCAN) {
 					struct proto_scan_text scan;
 
-					ruleset5_take_scan(&scan);
+					if (using_ruleset6())
+						ruleset6_take_scan(&scan);
+					else
+						ruleset5_take_scan(&scan);
 					if (pthread_mutex_lock(&session->mu) == 0) {
 						session->scan = scan;
 						pthread_mutex_unlock(&session->mu);
@@ -1328,8 +1381,12 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 		struct proto_action end;
 
 		if (region != NULL &&
-		    __atomic_exchange_n(&region->reserved1, 0u, __ATOMIC_ACQ_REL) != 0)
-			ruleset5_request_full();
+		    __atomic_exchange_n(&region->reserved1, 0u, __ATOMIC_ACQ_REL) != 0) {
+			if (using_ruleset6())
+				ruleset6_request_full();
+			else
+				ruleset5_request_full();
+		}
 		memset(&end, 0, sizeof end);
 		active_ruleset->apply(ruleset_state, &end);
 	}
@@ -1459,7 +1516,9 @@ int main(int argc, char **argv)
 	if (trace_config)
 		filter_mode = SIM_TRACE_ALL;
 	ruleset5_set_log(enqueue_event);
+	ruleset6_set_log(enqueue_event);
 	ruleset5_set_trace(trace_config);
+	ruleset6_set_trace(trace_config);
 	if (mysql_library_init(0, NULL, NULL) != 0) {
 		note("mysql init failed\n");
 		return 1;
