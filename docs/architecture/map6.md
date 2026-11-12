@@ -4,21 +4,13 @@ Companion to protocol docs/architecture/map6.md.
 
 ## Publish
 
-Ruleset6 publishes the centered 9×9 (entity at local 4,4) and sets:
-
-- origin/offset (world coordinates of local 0,0)
-- publisher tag
-- geometry id
-- per-cell generation watermark
-
-PROTO_VIEW_MORE stays set until the final chunk of a multi-frame view.
+The selected ruleset publishes the whole world. This process copies that image into the map memfd. Communication extracts the centered 9×9. The image carries the window fields the ruleset filled: origin, publisher, `world_gen`, and per-cell watermarks. `PROTO_VIEW_MORE` stays set until the final chunk of a multi-frame view.
 
 ## Persistence
 
-flush=off: the store under sim/<mapname>.str is read once at startup and never written. No flush thread.
-flush=on: the existing flush path writes the authoritative world map.
+`flush=off`, and a missing key, reads `sim/<mapname>.str` once at startup and does not write. `flush=on` asks the ruleset to copy the cells and the entities on the world thread, and this process's flush thread writes that buffer. Ruleset 6 copies an STR6 file. The value `objects` is not accepted.
 
-Belief maps are not the simulation’s responsibility; communication (and later message) own them. ruleset5 `family_id` stays on the object record and is written 0. Remove it in the MAP6 pass, not in a ruleset5 edit. The `families/` belief path is the same leftover.
+Belief maps are not this process. Communication, and later the message process, own them. Family fields on the object record are `ruleset/docs/architecture/map6.md`.
 
 ## Delta vs full
 
