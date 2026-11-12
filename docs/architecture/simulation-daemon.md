@@ -40,8 +40,9 @@ key, exits the process. The high-level log is written either
 way. Changing the key takes a restart.
 
 The same file may name `flush`. The simulation reads that key
-once in the same pass. `off` writes nothing. `on` writes one
-STR5 file of the cells and the entities. A missing key is `off`.
+once in the same pass. `off` writes nothing. `on` writes the
+buffer the selected ruleset's `save` copied: STR6 for ruleset6,
+STR5 for ruleset5. A missing key is `off`.
 Any other value, including `objects`, exits the process. The
 master accepts the key and does not use the value.
 
@@ -58,13 +59,15 @@ and modify-terrain for a login with the game-master bit.
 Movement, harvest, deposit, pickup, and drop stay withheld.
 
 The same file must name `ruleset_name`. The simulation reads
-that key once in the same pass. It calls `sim_ruleset5_export`
-and uses that ruleset when `name` matches. A missing key exits
+that key once in the same pass. It selects `sim_ruleset6_export`
+or `sim_ruleset5_export` when `name` matches. A missing key exits
 the process.
 Any other name exits the process. The master requires the key
-before it spawns. The contract is `docs/architecture/ruleset.md`
-in the protocol repository. The keys and the sample file are
-in `docs/etc-gamed.txt` and `config/game-root/game.conf`.
+before it spawns. The hook table is `docs/architecture/ruleset.md`
+in the protocol repository. The ruleset body is the ruleset
+repository. The keys and the sample file are
+in `docs/etc-gamed.txt` and `config/game-root/game.conf` in the
+master repository.
 
 `--control-fd` is the control region, fd 4. This version passes one
 `--map-fd`, the map memfd on fd 5, because the listener is fd 6.
@@ -87,7 +90,8 @@ layout magics and versions it was built with.
 `PROTO_LAYOUT_VERSION`, `PROTO_STORE5_MAGIC` and
 `PROTO_STORE5_VERSION`, `PROTO_MAP5_MAGIC` and
 `PROTO_MAP5_VERSION`, `PROTO_OBJ5_MAGIC` and
-`PROTO_OBJ5_VERSION`, `PROTO_MAP_VERSION`, `PROTO_VIEW_MAGIC`,
+`PROTO_OBJ5_VERSION`, then the same three for STR6, MAP6, and
+OBJ6, then `PROTO_MAP_VERSION`, `PROTO_VIEW_MAGIC`,
 `PROTO_QUEUE_MAGIC`, and `PROTO_CONTROL_REGION_MAGIC`. A magic
 is the four characters of its value. Stdout and stderr are
 line-buffered, so those lines reach the log as they are written.
@@ -122,6 +126,16 @@ The thread calls the ruleset's `apply` for each slot. It
 round-robins across sessions. Scheduled tasks and spurious tasks
 are not in this version. The logging thread is the only database
 holder. MySQL is not on the world thread.
+
+The world thread waits until `work_pending` is set. It then drains
+the actions already queued, applies them, and publishes once. An
+empty queue does not advance the tick.
+
+`ruleset_name` selects the export. Ruleset 6 publishes a MAP6 image
+of the whole world. That store and its predicates are
+`ruleset/docs/architecture/ruleset6.md`. Communication extracts the
+9×9. The paragraphs from here through the Ruleset 5 image describe
+the store this process still loads when the name is `ruleset5`.
 
 ruleset5 is one 10 by 10 chunk and one world thread. Load reads
 one `STR5` file at the map path. The cells section is `MAP5`,
