@@ -131,75 +131,81 @@ The world thread waits until `work_pending` is set. It then drains
 the actions already queued, applies them, and publishes once. An
 empty queue does not advance the tick.
 
-`ruleset_name` selects the export. Ruleset 6 publishes a MAP6 image
-of the whole world. That store and its predicates are
-`ruleset/docs/architecture/ruleset6.md`. Communication extracts the
-9×9. The paragraphs from here through the Ruleset 5 image describe
-the store this process still loads when the name is `ruleset5`.
+
+Publish
+-------
+
+The map memfd holds three copies of one image. `nbytes` in the
+control slot is one copy. `front_offset` 0 is the base. At startup
+the three slots are filled from the load. Front starts at slot 0,
+Back at slot 1, and the third slot is the hold.
+
+The world thread writes only Back. Before the tick it copies Front
+onto Back, outside the seqlock, then applies the queued actions on
+Back. It then calls `apply` with a zeroed action. That bumps
+`sim_tick`, rebuilds the affordance map, bumps `generation`, and
+projects the image.
+
+Publish waits until the flush thread is idle. The seqlock covers
+the `front_offset` store and nothing else. The critical section
+adds one to `sequence`, stores `front_offset` as the new Front
+times the stride, then adds one again so `sequence` is even. The
+old Front becomes the hold. The old hold becomes Back. A shutdown
+that begins before that store leaves Back unpublished and does not
+advance `read_index`. The store is what lets the world thread
+advance `read_index`.
+
+Communication copies one image while `sequence` is even and
+unchanged across the copy. The slot fields are
+`protocol/docs/architecture/control-region.md`. The selected
+ruleset chooses the image bytes. Ruleset 6 publishes a MAP6 image
+of the whole world. Ruleset 5 publishes a MAP5 image.
+
+
+Persistence
+-----------
+
+`flush` is read once at startup, in the same pass as the other
+keys above. A missing key is off. `0` does not start a flush
+thread and does not write a file. `1` starts the thread. The value
+`objects` is rejected and the process exits.
+
+When flush is on, the world thread calls the ruleset's `save` on
+the image just published. That buffer is the cells and the
+entities. The affordance block, the cargo block, and the result
+records are not in the file. The flush thread writes the buffer
+to `path.tmp`, fsyncs, renames it over the map path, and fsyncs
+the parent directory. On SIGTERM, SIGINT, or SIGHUP it writes a
+snapshot already queued, then the process exits. A crash loses a
+change that has not been flushed. The next start loads the last
+complete file. MySQL is not on this path.
+
+Ruleset 6 writes one STR6 file. Ruleset 5 writes one STR5 file.
+What those files contain is the ruleset note.
+
+
+`ruleset_name` selects the export. Ruleset 6's store and predicates
+are `ruleset/docs/architecture/ruleset6.md`. Communication extracts
+the 9×9. The paragraphs from here through the Ruleset 5 image
+describe the store this process still loads when the name is
+`ruleset5`.
 
 ruleset5 is one 10 by 10 chunk and one world thread. Load reads
 one `STR5` file at the map path. The cells section is `MAP5`,
-version 6. The header is 32 bytes. The count word in that section is reserved and
-zero, and no objects follow the cells. The entity section is
-`OBJ5`, version 5. `MAP1`, `MAP2`, and a raw `MAP5` file are
-not accepted. A missing path fails the load. Entities come
-from the entity section. The published generation is the newer
-of the two sections. `flush=off` writes nothing. `flush=on` writes one `STR5`
-file. The value `objects` is rejected.
+version 6. The header is 32 bytes. The count word in that section
+is reserved and zero, and no objects follow the cells. The entity
+section is `OBJ5`, version 5. `MAP1`, `MAP2`, and a raw `MAP5`
+file are not accepted. A missing path fails the load. A cells
+section whose version is not 6 fails the load with `bad image`.
+Entities come from the entity section. The published generation
+is the newer of the two sections. The file write is Persistence
+above.
 
-The simulation does not convert an older store. A cells section
-whose version is not 6 fails the load with `bad image`. Convert
-with `map5_5_to_map5_6` from the ruleset repository. It is not linked into gamed,
-simulation, or communication. Give it the old store and a new
-path, then replace the map file yourself.
-
-`map_creator` in the ruleset repository writes a fresh 10 by 10 STR5 file. The
-hall, deer, and agent counts are `#define`s in that file. The
-only argument is `--seed`. The same seed and the same defines
-write the same bytes. Water and mountain are rare on that small
-grid, and repair keeps at least 90 cells walkable. It is not
-linked into the daemons. Copy its stdout onto the map path yourself.
-`map_creator` and `map5_5_to_map5_6` are one-shot lab tools worth
-keeping, and either may be built out later, but neither is
-mission-critical, and a failure of either does not hold the
-daemon build.
-
-STR5 stays version 1. Copy the entity section unchanged. Only
-the cells header changes, and that moves where the entities sit.
-
-A version-5 cells header is 48 bytes. Offset 0 is magic `MAP5`.
-Offset 4 is version 5. Offset 8 is `chunk_x`, 12 is `chunk_y`,
-16 is `shard_id`, and 20 is `flags`. Offset 24 is `generation`
-(`uint64`). Offset 32 is `cell_count`. Offset 36 is
-`objects_reserved`. Offset 40 is `valid_through_unix_ns`. The
-cell records start at offset 48.
-
-A version-6 cells header is 32 bytes. Offset 0 is magic `MAP5`.
-Offset 4 is version 6 and a zero `reserved0`. Offset 8 is
-`generation`, copied from the old offset 24. Offset 16 is
-`flags`, copied from the old offset 20. Offset 20 is
-`cell_count`, copied from the old offset 32. Offset 24 is
-`objects_reserved`, copied from the old offset 36, and it stays
-0. Four zero bytes finish the header. The cell records start at
-offset 32. `chunk_x`, `chunk_y`, `shard_id`, and
-`valid_through_unix_ns` are dropped.
-
-Rewrite the section directory. Cells stay at file offset 64.
-Their length is 32 plus `cell_count` times 16. Place the entity
-bytes at the next multiple of 8 and leave any gap zero. Write
-that to a new path. The server will not rewrite the old path.
-
-The lab files `testgame5_10x10.str`, `testgame6_10x10.str`, and
-`testgame7_10x10.str` under each game's `sim/` directory in
-`/home/gamed` are that image:
-1840 bytes, cells length 1632 at offset 64, entities length 144
-at offset 1696. Those stores have no vital or identity
-components, so the entity section stays that length. A later
-flush of a living agent appends components 8 and 9 on that
-entity only. `build/map5_5_to_map5_6` reads an input path and
-writes an output path. The test loads
-`/home/gamed/testgame5/sim/testgame5_10x10.str` directly and
-does not rewrite it.
+The ruleset5 test loads
+`/home/gamed/testgame5/sim/testgame5_10x10.str` and does not
+rewrite it. That file is 1840 bytes. The cells section is 1632
+bytes at offset 64. The entity section is 144 bytes at offset
+1696, and it has no vital or identity components.
 
 Entities live in a sparse set private to this process. The dense
 index is not the published id. A player id is
@@ -221,30 +227,12 @@ exist on every slot and stay unused unless both bits are set.
 version 6. There is no converter for these components.
 Only the world thread mutates the set. A contained item has no
 position, so it is absent from the object list and from the name
-table.
-
-The memfd holds three copies of one image, magic `MAP5`, version
-6. `nbytes` is one copy. The count word is how many objects have
-a position. After 256 object slots, a trailer holds `sim_tick`,
-a component summary, 256 result records, a fixed affordance
-block of 128 actor rows and 16 actions, and a cargo block of
-every player pack. `PROTO_MAP5_CARGO_PACKS` and `ECS_ACCT_CAP`
-are both 128. The world thread copies Front onto Back, outside
-the seqlock, then applies on Back. It takes the actions already
-queued, then calls `apply` with a zeroed action. That bumps
-`sim_tick`, rebuilds the affordance map, bumps `generation`, and
-projects the image. Publish then rotates the three pointers and
-stores `front_offset`. That store is what lets the world thread
-advance `read_index`. A shutdown that begins before the store
-does not acknowledge the tick. When `flush` is `on`, that same
-turn copies the cells and the entities into one buffer and the
-flush thread writes it to `path.tmp`, fsyncs, and renames it
-over the map path. The affordance block and the result
-records stay out of the file. `flush=off` does not start the
-thread. On SIGTERM, SIGINT, or SIGHUP the flush thread writes a
-snapshot already queued, then the process exits. A crash loses
-a change that has not been flushed. The last complete file is
-what the next start loads.
+table. Publish and the file write are the headings above. This
+image is magic `MAP5`, version 6. After 256 object slots, a
+trailer holds `sim_tick`, a component summary, 256 result
+records, a fixed affordance block of 128 actor rows and 16
+actions, and a cargo block of every player pack.
+`PROTO_MAP5_CARGO_PACKS` and `ECS_ACCT_CAP` are both 128.
 
 The affordance map is a derived cache on this thread. It is not
 in the ECS and it is not written to the MAP5 or OBJ5 file. Each
