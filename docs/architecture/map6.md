@@ -10,7 +10,7 @@ The selected ruleset publishes the whole world. This process copies that image i
 
 `flush=off`, and a missing key, reads `sim/<mapname>.str` once at startup and does not write. `flush=on` asks the ruleset to copy the cells and the entities on the world thread, and this process's flush thread writes that buffer. Ruleset 6 copies an STR6 file. The value `objects` is not accepted.
 
-Belief maps are not this process. Communication, and later the message process, own them. Family fields on the object record are `ruleset/docs/architecture/map6.md`.
+Belief maps are not this process. Communication owns them. The message process stores no map. Family fields on the object record are `ruleset/docs/architecture/map6.md`.
 
 ## Delta vs full
 
