@@ -1,6 +1,6 @@
 ## Project instructions
 
-- The simulation half of the pair. `simulation.c` is the program. `build/simulation` is the binary. No public port. It does not detach and does not spawn further daemons. The master passes the config, the database name, the map path, and the memfds. The working directory is `<game>/sim`.
+- One of the core_daemons. `simulation.c` is the program. `build/simulation` is the binary. No public port. It does not detach and does not spawn further daemons. The master passes the config, the database name, the map path, and the memfds. The working directory is `<game>/sim`.
 - It maps the control memfd and the map memfd. One world thread drains every session queue and calls the ruleset's `apply`. That thread is the only writer of the map cache. It does not talk to communication by socket.
 - It links both ruleset archives and `ruleset/include/sim_event.h`, and selects the export named by `ruleset_name` in the game config. The ruleset body stays in the ruleset repository. The hook table is `protocol/rulesets/ruleset_contract.h`. This repository decides which export runs. It does not redefine the struct.
 - `flush=on` copies the store on the world thread, and a flush thread writes that file. `flush=off`, and a missing key, reads the store once and does not write. The value `objects` is not accepted. Belief maps are not this process.

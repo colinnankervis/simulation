@@ -2,7 +2,7 @@ Simulation daemon
 =================
 
 The simulation runs the game engine. The master spawns it as one
-half of a pair. The other half is the communication daemon. It has
+of the core_daemons, with communication and message. It has
 no public port. It does not talk to the communication daemon by
 socket. It does not detach, and it does not spawn further daemons.
 A line on stderr starts with the local time, `simulation`, and the catalog config name from the `--config` file stem: `simulation testgame5:`. The name is absent until that path is accepted.
@@ -74,7 +74,7 @@ master repository.
 `--map` is the resolved path of that image. `--supervisor-fd` is the
 unix socket back to the master, fd 3. A restart passes the same
 config path and the map path again. SIGHUP is received by the
-master, which rereads the config and replaces the pair.
+master, which rereads the config and replaces the core_daemons.
 
 In its own main it sets PR_SET_PDEATHSIG to SIGTERM. If getppid is
 1, the parent is already gone and it exits 1 before it starts. It
