@@ -4,7 +4,7 @@ Companion to protocol `phase2a-family-protocol.md` and agent `phase2b-worker-dem
 
 ## Authority
 
-The simulation creates and destroys unit entities, including where they stand. A loaded caste starts with zero bodies. A script login does not `ENTER`, and `spawn_location` on the agent row does not place a unit. Player `ENTER` is unchanged. Script login does not `ENTER`. A unit's identity kind is `PROTO_IDENTITY_AGENT`. `family_id` is written 0. `caste_id` on the identity and on the published object is `caste.id`.
+The simulation creates and destroys unit entities, including where they stand. A loaded caste starts with zero bodies. A script login does not `ENTER`. Player `ENTER` carries no spawn string, and the first enterable cell is used. Script login does not `ENTER`. A unit's identity kind is `PROTO_IDENTITY_AGENT`. `family_id` is written 0. `caste_id` on the identity and on the published object is `caste.id`.
 
 A caste row is a species. Creating one is a speciation event on the agenthost control channel. It is not this path and it writes no entity.
 
