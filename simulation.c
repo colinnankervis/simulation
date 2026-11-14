@@ -17,9 +17,9 @@
  * waits on the existing work_cv when the queue is empty. A logging
  * thread writes simulation_log for every rank 1 or 2 record.
  * simulation_trace is written only when that config key is on and
- * the record passes the trace filter. The high-level log has no
- * off switch. simulation_trace is read once at startup and
- * defaults to off. It exits on SIGTERM.
+ * the record passes the trace filter. Both tables take the same
+ * row. The high-level log has no off switch. simulation_trace is
+ * read once at startup and defaults to off. It exits on SIGTERM.
  * The ruleset contract is docs/architecture/ruleset.md in the
  * protocol repository.
  */
@@ -913,6 +913,48 @@ static void high_fields(const struct sim_event *ev, char *action, size_t action_
 		if (ev->have_detail)
 			snprintf(outcome, outcome_n, "%s", ev->detail);
 		break;
+	case SIM_EVENT_INVENTORY_CHANGE:
+		snprintf(action, action_n, "inventory");
+		if (ev->have_detail)
+			snprintf(action, action_n, "%s", ev->detail);
+		if (ev->have_target) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->target_id);
+			*have_target = 1;
+		}
+		break;
+	case SIM_EVENT_VITALS_CHANGE:
+		snprintf(action, action_n, "vitals");
+		if (ev->have_entity) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->entity_id);
+			*have_target = 1;
+		}
+		break;
+	case SIM_EVENT_COMMAND_ACCEPTED:
+		snprintf(action, action_n, "accepted");
+		if (ev->have_target) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->target_id);
+			*have_target = 1;
+		}
+		break;
+	case SIM_EVENT_COMMAND_REJECTED:
+		snprintf(action, action_n, "rejected");
+		if (ev->have_detail)
+			snprintf(outcome, outcome_n, "%s", ev->detail);
+		if (ev->have_target) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->target_id);
+			*have_target = 1;
+		}
+		break;
+	case SIM_EVENT_POSITION_SETTLED:
+		snprintf(action, action_n, "move");
+		if (ev->have_entity) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->entity_id);
+			*have_target = 1;
+		}
+		break;
+	case SIM_EVENT_AFFORDANCE_REBUILT:
+		snprintf(action, action_n, "rebuild");
+		break;
 	default:
 		break;
 	}
@@ -920,7 +962,7 @@ static void high_fields(const struct sim_event *ev, char *action, size_t action_
 
 static MYSQL_STMT *prepare_insert(MYSQL *db, MYSQL_STMT **slot, const char *sql_fmt)
 {
-	char sql[768];
+	char sql[1024];
 	MYSQL_STMT *st;
 	int n;
 
@@ -975,77 +1017,28 @@ static int bind_str(MYSQL_BIND *b, const char *text, unsigned long *length, char
 	return 0;
 }
 
-/* 0 inserted. -1 retries the same row. */
-static int insert_high(MYSQL *db, const struct sim_event *ev)
+/* 0 inserted. -1 retries the same row.
+ * caste_id, entity_kind, x, and y stay null. Both tables take this row.
+ */
+static int insert_event(MYSQL *db, MYSQL_STMT **slot, const char *sql_fmt,
+			 const struct sim_event *ev)
 {
 	MYSQL_STMT *st;
-	MYSQL_BIND bind[9];
+	MYSQL_BIND bind[16];
 	char action[32];
-	char target[64];
+	char target_text[64];
 	char outcome[32];
 	const char *kind;
 	unsigned long kind_len;
 	unsigned long action_len;
 	unsigned long target_len;
 	unsigned long outcome_len;
-	char actor_null;
-	char target_null;
-	char kind_null;
-	uint64_t tick;
-	uint64_t generation;
-	uint64_t world;
-	uint64_t actor;
-	uint32_t target_kind;
-	int have_target;
-	static const char *sql_fmt =
-		"INSERT INTO `%s`.simulation_log "
-		"(sim_tick, generation, world_version, event_kind, actor_user_id, action, target, target_kind, outcome) "
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
-
-	kind = sim_event_kind_name(ev->kind);
-	if (kind == NULL)
-		return 0;
-	st = prepare_insert(db, &log_stmt, sql_fmt);
-	if (st == NULL)
-		return -1;
-	high_fields(ev, action, sizeof action, target, sizeof target, &have_target, outcome,
-		    sizeof outcome);
-	tick = ev->sim_tick;
-	generation = ev->generation;
-	world = ev->world_version;
-	actor = ev->actor_id;
-	target_kind = ev->target_kind;
-	actor_null = ev->have_actor ? 0 : 1;
-	target_null = have_target ? 0 : 1;
-	kind_null = ev->have_target_kind ? 0 : 1;
-	memset(bind, 0, sizeof bind);
-	bind_u64(&bind[0], &tick, NULL);
-	bind_u64(&bind[1], &generation, NULL);
-	bind_u64(&bind[2], &world, NULL);
-	bind_str(&bind[3], kind, &kind_len, NULL);
-	bind_u64(&bind[4], &actor, &actor_null);
-	bind_str(&bind[5], action, &action_len, NULL);
-	bind_str(&bind[6], target, &target_len, &target_null);
-	bind_u32(&bind[7], &target_kind, &kind_null);
-	bind_str(&bind[8], outcome, &outcome_len, NULL);
-	if (mysql_stmt_bind_param(st, bind) != 0 || mysql_stmt_execute(st) != 0) {
-		note("log: %s\n", mysql_stmt_error(st));
-		return -1;
-	}
-	return 0;
-}
-
-static int insert_trace(MYSQL *db, const struct sim_event *ev)
-{
-	MYSQL_STMT *st;
-	MYSQL_BIND bind[13];
-	const char *kind;
-	unsigned long kind_len;
 	unsigned long old_len;
 	unsigned long new_len;
 	unsigned long detail_len;
 	char actor_null;
-	char target_null;
+	char text_null;
+	char id_null;
 	char kind_null;
 	char action_null;
 	char entity_null;
@@ -1056,34 +1049,33 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	uint64_t generation;
 	uint64_t world;
 	uint64_t actor;
-	uint64_t target;
+	uint64_t target_id;
 	uint64_t entity;
 	uint32_t target_kind;
-	unsigned short action;
+	unsigned short action_id;
 	unsigned char rank;
-	static const char *sql_fmt =
-		"INSERT INTO `%s`.simulation_trace "
-		"(sim_tick, generation, world_version, event_kind, actor_id, target_id, target_kind, action_id, "
-		"entity_id, old_value, new_value, detail, log_rank) "
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+	int have_text;
 
 	kind = sim_event_kind_name(ev->kind);
 	rank = (unsigned char)sim_event_rank(ev->kind);
-	if (kind == NULL || rank == 0 || ev->kind == (uint16_t)SIM_EVENT_LOG_DROP)
+	if (kind == NULL || rank == 0)
 		return 0;
-	st = prepare_insert(db, &trace_stmt, sql_fmt);
+	st = prepare_insert(db, slot, sql_fmt);
 	if (st == NULL)
 		return -1;
+	high_fields(ev, action, sizeof action, target_text, sizeof target_text, &have_text,
+		    outcome, sizeof outcome);
 	tick = ev->sim_tick;
 	generation = ev->generation;
 	world = ev->world_version;
 	actor = ev->actor_id;
-	target = ev->target_id;
+	target_id = ev->target_id;
 	target_kind = ev->target_kind;
 	entity = ev->entity_id;
-	action = ev->action_id;
+	action_id = ev->action_id;
 	actor_null = ev->have_actor ? 0 : 1;
-	target_null = ev->have_target ? 0 : 1;
+	text_null = have_text ? 0 : 1;
+	id_null = ev->have_target ? 0 : 1;
 	kind_null = ev->have_target_kind ? 0 : 1;
 	action_null = ev->have_action ? 0 : 1;
 	entity_null = ev->have_entity ? 0 : 1;
@@ -1096,26 +1088,55 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 	bind_u64(&bind[2], &world, NULL);
 	bind_str(&bind[3], kind, &kind_len, NULL);
 	bind_u64(&bind[4], &actor, &actor_null);
-	bind_u64(&bind[5], &target, &target_null);
-	bind_u32(&bind[6], &target_kind, &kind_null);
-	memset(&bind[7], 0, sizeof bind[7]);
-	bind[7].buffer_type = MYSQL_TYPE_SHORT;
-	bind[7].buffer = &action;
-	bind[7].is_unsigned = 1;
-	bind[7].is_null = &action_null;
-	bind_u64(&bind[8], &entity, &entity_null);
-	bind_str(&bind[9], ev->old_value, &old_len, &old_null);
-	bind_str(&bind[10], ev->new_value, &new_len, &new_null);
-	bind_str(&bind[11], ev->detail, &detail_len, &detail_null);
-	memset(&bind[12], 0, sizeof bind[12]);
-	bind[12].buffer_type = MYSQL_TYPE_TINY;
-	bind[12].buffer = &rank;
-	bind[12].is_unsigned = 1;
+	bind_str(&bind[5], action, &action_len, NULL);
+	memset(&bind[6], 0, sizeof bind[6]);
+	bind[6].buffer_type = MYSQL_TYPE_SHORT;
+	bind[6].buffer = &action_id;
+	bind[6].is_unsigned = 1;
+	bind[6].is_null = &action_null;
+	bind_str(&bind[7], target_text, &target_len, &text_null);
+	bind_u64(&bind[8], &target_id, &id_null);
+	bind_u32(&bind[9], &target_kind, &kind_null);
+	bind_u64(&bind[10], &entity, &entity_null);
+	bind_str(&bind[11], ev->old_value, &old_len, &old_null);
+	bind_str(&bind[12], ev->new_value, &new_len, &new_null);
+	bind_str(&bind[13], ev->detail, &detail_len, &detail_null);
+	bind_str(&bind[14], outcome, &outcome_len, NULL);
+	memset(&bind[15], 0, sizeof bind[15]);
+	bind[15].buffer_type = MYSQL_TYPE_TINY;
+	bind[15].buffer = &rank;
+	bind[15].is_unsigned = 1;
 	if (mysql_stmt_bind_param(st, bind) != 0 || mysql_stmt_execute(st) != 0) {
 		note("log: %s\n", mysql_stmt_error(st));
 		return -1;
 	}
 	return 0;
+}
+
+static int insert_high(MYSQL *db, const struct sim_event *ev)
+{
+	static const char *sql_fmt =
+		"INSERT INTO `%s`.simulation_log "
+		"(sim_tick, generation, world_version, event_kind, actor_id, action, action_id, "
+		"target, target_id, target_kind, entity_id, old_value, new_value, detail, outcome, "
+		"log_rank) "
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+	return insert_event(db, &log_stmt, sql_fmt, ev);
+}
+
+static int insert_trace(MYSQL *db, const struct sim_event *ev)
+{
+	static const char *sql_fmt =
+		"INSERT INTO `%s`.simulation_trace "
+		"(sim_tick, generation, world_version, event_kind, actor_id, action, action_id, "
+		"target, target_id, target_kind, entity_id, old_value, new_value, detail, outcome, "
+		"log_rank) "
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+	if (ev->kind == (uint16_t)SIM_EVENT_LOG_DROP)
+		return 0;
+	return insert_event(db, &trace_stmt, sql_fmt, ev);
 }
 
 static void apply_filter(const struct sim_event *ev)

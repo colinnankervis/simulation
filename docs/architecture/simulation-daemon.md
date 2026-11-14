@@ -349,25 +349,24 @@ drops the record. The logger later writes one `log_drop` row on
 `simulation_log` whose outcome is the cumulative drop count.
 
 Rank 1 and 2 always go to `simulation_log`. That table has no off
-switch. The row carries `sim_tick`, `world_version`, `event_kind`,
-the account when the record has an actor, `action`, an optional
-`target`, an optional `target_kind`, and `outcome`. `target_kind`
-is the ruleset designation of the target entity and is null when
-the row has none. World start is written after the map
-loads, with outcome `trace_on` or `trace_off`. World stop is
-written on SIGTERM. Coarse create, destroy, and release are rows.
-Season, battle, and first-contact kinds exist for a later cut.
+switch. `simulation_trace` receives the same row when the config
+key is on and the row passes the filter held by this thread.
+The column list is in the historian schema note. `caste_id`,
+`entity_kind`, `x`, and `y` are left null. World start is written
+after the map loads, with outcome `trace_on` or `trace_off`.
+World stop is written on SIGTERM. Coarse create, destroy, and
+release are rows. Season, battle, and first-contact kinds exist
+for a later cut. `log_drop` is written only on `simulation_log`.
 
-`simulation_trace` is written when the config key is on and the
-row passes the filter held by this thread. It stores the same
-`target_kind`. The filter starts
-unfiltered. A game master can set it to off, unfiltered, or one
-entity. The filter advances when the control row has been
-written, in queue order. Rank 3 and above are command rejected,
-command accepted, position settled, inventory change, vitals
-change, and affordance-cache rebuilt. The world thread leaves
-those records unbuilt while the config key is off, and this
-thread leaves the trace statement unprepared in that case.
+The filter starts unfiltered. A game master can set it to off,
+unfiltered, or one entity. The filter advances when the control
+row has been written, in queue order. Rank 3 and above are
+command rejected, command accepted, position settled, inventory
+change, vitals change, and affordance-cache rebuilt. The world
+thread leaves those records unbuilt while the config key is off,
+and this thread leaves the trace statement unprepared in that
+case. `log_rank` may be 1 through 100. The assignments in
+`sim_event_rank` are still 1 through 8.
 
 The account reads `/etc/gamed/simulation.cnf` when it has a row to
 write. It may insert `simulation_log` and `simulation_trace`.
