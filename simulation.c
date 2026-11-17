@@ -780,6 +780,7 @@ static MYSQL *open_db(void)
 
 static MYSQL_STMT *log_stmt;
 static MYSQL_STMT *trace_stmt;
+static MYSQL_STMT *admin_stmt;
 
 static void close_stmts(void)
 {
@@ -790,6 +791,10 @@ static void close_stmts(void)
 	if (trace_stmt != NULL) {
 		mysql_stmt_close(trace_stmt);
 		trace_stmt = NULL;
+	}
+	if (admin_stmt != NULL) {
+		mysql_stmt_close(admin_stmt);
+		admin_stmt = NULL;
 	}
 }
 
@@ -1175,6 +1180,148 @@ static void log_pause(void)
 	nanosleep(&pause, NULL);
 }
 
+static uint32_t admin_threshold(uint32_t max_occ, uint32_t cap)
+{
+	uint32_t pct;
+
+	if (cap == 0)
+		return 0;
+	pct = max_occ * 100u / cap;
+	if (pct >= 100u)
+		return 100u;
+	if (pct >= 90u)
+		return 90u;
+	if (pct >= 75u)
+		return 75u;
+	if (pct >= 50u)
+		return 50u;
+	if (pct >= 25u)
+		return 25u;
+	return 0;
+}
+
+static int admin_told;
+
+static void admin_fail(void)
+{
+	if (!admin_told) {
+		note("admin_log was not written\n");
+		admin_told = 1;
+	}
+}
+
+static int admin_insert(MYSQL *db, const char *region, uint32_t current, uint32_t max_occ,
+			uint32_t thr)
+{
+	static const char *sql_fmt =
+		"INSERT INTO `%s`.admin_log "
+		"(process_name, region_name, current_occ, max_occ, threshold_pct) "
+		"VALUES (?,?,?,?,?)";
+	MYSQL_STMT *st;
+	MYSQL_BIND b[5];
+	unsigned long plen;
+	unsigned long rlen;
+	char process[] = "simulation";
+	uint32_t cur;
+	uint32_t mx;
+	unsigned char pct;
+
+	if (admin_stmt == NULL) {
+		char sql[1024];
+		int n;
+
+		if (game_database == NULL)
+			return -1;
+		n = snprintf(sql, sizeof sql, sql_fmt, game_database);
+		if (n < 0 || (size_t)n >= sizeof sql)
+			return -1;
+		st = mysql_stmt_init(db);
+		if (st == NULL)
+			return -1;
+		if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+			mysql_stmt_close(st);
+			return -1;
+		}
+		admin_stmt = st;
+	}
+	st = admin_stmt;
+	plen = (unsigned long)strlen(process);
+	rlen = (unsigned long)strlen(region);
+	cur = current;
+	mx = max_occ;
+	pct = (unsigned char)thr;
+	memset(b, 0, sizeof b);
+	b[0].buffer_type = MYSQL_TYPE_STRING;
+	b[0].buffer = process;
+	b[0].buffer_length = plen;
+	b[0].length = &plen;
+	b[1].buffer_type = MYSQL_TYPE_STRING;
+	b[1].buffer = (void *)region;
+	b[1].buffer_length = rlen;
+	b[1].length = &rlen;
+	b[2].buffer_type = MYSQL_TYPE_LONG;
+	b[2].buffer = &cur;
+	b[2].is_unsigned = 1;
+	b[3].buffer_type = MYSQL_TYPE_LONG;
+	b[3].buffer = &mx;
+	b[3].is_unsigned = 1;
+	b[4].buffer_type = MYSQL_TYPE_TINY;
+	b[4].buffer = &pct;
+	b[4].is_unsigned = 1;
+	if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
+		mysql_stmt_close(st);
+		admin_stmt = NULL;
+		return -1;
+	}
+	return 0;
+}
+
+static void admin_sample(MYSQL **db)
+{
+	uint32_t i;
+
+	if (control_region == NULL)
+		return;
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		struct proto_action_queue *q = &control_region->session[i].queue;
+		uint32_t wr;
+		uint32_t rd;
+		uint32_t cap;
+		uint32_t cur;
+		uint32_t mx;
+		uint32_t last;
+		uint32_t thr;
+		char region[16];
+
+		wr = atomic_load_explicit((_Atomic uint32_t *)&q->write_index,
+					  memory_order_acquire);
+		rd = atomic_load_explicit((_Atomic uint32_t *)&q->read_index,
+					  memory_order_acquire);
+		mx = atomic_load_explicit((_Atomic uint32_t *)&q->max_occupancy,
+					  memory_order_acquire);
+		last = atomic_load_explicit((_Atomic uint32_t *)&q->last_threshold,
+					    memory_order_acquire);
+		cap = q->capacity != 0 ? q->capacity : PROTO_QUEUE_CAP;
+		cur = wr - rd;
+		if (cur > cap)
+			cur = cap;
+		thr = admin_threshold(mx, cap);
+		if (thr == 0 || thr <= last)
+			continue;
+		if (db_live(db) != 0) {
+			admin_fail();
+			return;
+		}
+		snprintf(region, sizeof region, "session-%u", i);
+		if (admin_insert(*db, region, cur, mx, thr) != 0) {
+			admin_fail();
+			return;
+		}
+		atomic_store_explicit((_Atomic uint32_t *)&q->last_threshold, thr,
+				      memory_order_release);
+	}
+}
+
 /* The head stays until every required insert succeeds.
  * The filter changes when the control row has been written,
  * so earlier rows still use the previous mode.
@@ -1186,15 +1333,41 @@ static void *logging_thread(void *unused)
 	(void)unused;
 	mysql_thread_init();
 	for (;;) {
+		int timed_out = 0;
+
 		if (pthread_mutex_lock(&log_mu) != 0)
 			continue;
 		while (!job_active && !take_job()) {
-			if (pthread_cond_wait(&log_cv, &log_mu) != 0) {
+			struct timespec ts;
+			int wr;
+
+			if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+				if (pthread_cond_wait(&log_cv, &log_mu) != 0) {
+					pthread_mutex_unlock(&log_mu);
+					goto wait_failed;
+				}
+				continue;
+			}
+			ts.tv_nsec += 200000000L;
+			if (ts.tv_nsec >= 1000000000L) {
+				ts.tv_sec++;
+				ts.tv_nsec -= 1000000000L;
+			}
+			wr = pthread_cond_timedwait(&log_cv, &log_mu, &ts);
+			if (wr == ETIMEDOUT) {
+				timed_out = 1;
+				break;
+			}
+			if (wr != 0) {
 				pthread_mutex_unlock(&log_mu);
 				goto wait_failed;
 			}
 		}
 		pthread_mutex_unlock(&log_mu);
+		if (timed_out) {
+			admin_sample(&db);
+			continue;
+		}
 		if (!job_log_done) {
 			if (db_live(&db) != 0 || insert_high(db, &job_ev) != 0) {
 				log_pause();
@@ -1213,6 +1386,7 @@ static void *logging_thread(void *unused)
 			continue;
 		finish_job();
 		pthread_mutex_unlock(&log_mu);
+		admin_sample(&db);
 		continue;
 	wait_failed:
 		;
