@@ -373,3 +373,17 @@ write. It may insert `simulation_log` and `simulation_trace`.
 
 This file is the engine child. Config resolution and the allocation
 of the memfds are the master's.
+
+
+Admin log
+---------
+
+The same logging thread also samples the per-session action queues
+in the control region. On its normal schedule it reads each queue's
+`max_occupancy`, computes the highest threshold (50/75/90/100)
+crossed by that high-water mark, stores the value in
+`last_threshold` if it is higher than the previous value, and
+inserts one row into `admin_log` when a new threshold is recorded.
+The producer path only updates `max_occupancy`; the logger owns
+threshold logic and the database write. See
+`protocol/docs/architecture/control-region.md`.
