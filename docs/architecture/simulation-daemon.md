@@ -390,7 +390,7 @@ Admin log
 
 The same logging thread also samples the per-session action queues
 in the control region. On its normal schedule it reads each queue's
-`max_occupancy`, computes the highest threshold (25/50/75/90/100)
+`max_occupancy`, computes the highest threshold (5/10/25/50/75/90/95/100)
 crossed by that high-water mark, stores the value in
 `last_threshold` if it is higher than the previous value, and
 inserts one row into `admin_log` when a new threshold is recorded.
