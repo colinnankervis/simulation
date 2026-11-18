@@ -268,9 +268,10 @@ a player stays 0. A stored identity copies `caste_id` and does
 not copy `family_id`. Script
 login does not `ENTER`. A player `actor_id` is the wire account
 id when the annex supplies one, and otherwise the action's actor
-id. A unit is not planted by ENTER. `spawnunit` sets kind 40,
-identity kind agent, `actor_id` to `PROTO_UNIT_ACTOR_BASE` plus
-the object id, `caste_id`, and `owner_account`. Create,
+id. A unit is not planted by ENTER. Birth, still opcode 20, sets
+kind 50, 40, or 30, identity kind agent, `actor_id` to
+`PROTO_UNIT_ACTOR_BASE` plus the object id, `caste_id`, and
+`owner_account`. Create,
 harvest, and meat do not set these bits. Deer never receives
 them. A second ENTER leaves that player where it is and refreshes
 the game-master bit. Stored vitals and identity on that body are
@@ -348,25 +349,34 @@ world thread builds one record and enqueues it. A full queue
 drops the record. The logger later writes one `log_drop` row on
 `simulation_log` whose outcome is the cumulative drop count.
 
-Rank 1 and 2 always go to `simulation_log`. That table has no off
-switch. `simulation_trace` receives the same row when the config
-key is on and the row passes the filter held by this thread.
-The column list is in the historian schema note. `caste_id`,
-`entity_kind`, `x`, and `y` are left null. World start is written
-after the map loads, with outcome `trace_on` or `trace_off`.
-World stop is written on SIGTERM. Coarse create, destroy, and
-release are rows. Season, battle, and first-contact kinds exist
-for a later cut. `log_drop` is written only on `simulation_log`.
+`simulation_log` keeps every rank from 1 through 5. That table has
+no off switch. The ruleset reports every fact. This process drops
+a higher rank before the queue when `simulation_trace` is off, so
+a step does not crowd out a birth. `simulation_trace` receives the
+same row when the config key is on and the row passes the filter
+held by this thread, including ranks above 5. The column list is
+in the historian schema note. World start is written after the map
+loads, with outcome `trace_on` or `trace_off`. World stop is
+written on SIGTERM. `log_drop` is written only on `simulation_log`.
+
+Rank comes from `sim_event_rank` of the whole event. Rank 1 is the
+world, the session, the season, a battle, and first contact. Rank
+2 is created, destroyed, released, `log_drop`, birth, and death.
+Rank 3 is a harvest or a deposit: the amount, the resource kind,
+the body it left, and the body that received it. The meat's
+`entity_created` row stays rank 2 and is not a second score. Rank
+4 is `command_rejected` for harvest or deposit. Rank 5 is a terrain
+edit (`command_accepted`, detail `terrain`). Rank 6 is unused.
+Rank 7 is a settled position, any other accepted command, and any
+other rejection. Rank 8 is vitals, an affordance rebuild, pickup,
+and drop. Rank 9 is `trace_mode`. Rank 10 is `trace_target`.
+`log_rank` may be 1 through 100.
 
 The filter starts unfiltered. A game master can set it to off,
 unfiltered, or one entity. The filter advances when the control
-row has been written, in queue order. Rank 3 and above are
-command rejected, command accepted, position settled, inventory
-change, vitals change, and affordance-cache rebuilt. The world
-thread leaves those records unbuilt while the config key is off,
-and this thread leaves the trace statement unprepared in that
-case. `log_rank` may be 1 through 100. The assignments in
-`sim_event_rank` are still 1 through 8.
+row has been written, in queue order. Control rows are kept on the
+trace table when the config key is on. They are not history. This
+thread leaves the trace statement unprepared while the key is off.
 
 The account reads `/etc/gamed/simulation.cnf` when it has a row to
 write. It may insert `simulation_log` and `simulation_trace`.
