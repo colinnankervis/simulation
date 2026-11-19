@@ -5,7 +5,7 @@ The simulation runs the game engine. The master spawns it as one
 of the core_daemons, with communication and message. It has
 no public port. It does not talk to the communication daemon by
 socket. It does not detach, and it does not spawn further daemons.
-A line on stderr starts with the local time, `simulation`, and the catalog config name from the `--config` file stem: `simulation testgame5:`. The name is absent until that path is accepted.
+A line on stderr starts with the local time, `simulation`, and the catalog config name from the `--config` file stem: `simulation testgame7:`. The name is absent until that path is accepted.
 When the master is writing `/var/log/gamed`, this process's stdout
 and stderr are `simulation.<host_id>.<game_id>.log` in that
 directory. host_id comes from the topology file. game_id is the
@@ -41,8 +41,8 @@ way. Changing the key takes a restart.
 
 The same file may name `flush`. The simulation reads that key
 once in the same pass. `off` writes nothing. `on` writes the
-buffer the selected ruleset's `save` copied: STR6 for ruleset6,
-STR5 for ruleset5. A missing key is `off`.
+buffer the selected ruleset's `save` copied. Ruleset 6 writes one
+STR6 file. A missing key is `off`.
 Any other value, including `objects`, exits the process. The
 master accepts the key and does not use the value.
 
@@ -59,10 +59,10 @@ and modify-terrain for a login with the game-master bit.
 Movement, harvest, deposit, pickup, and drop stay withheld.
 
 The same file must name `ruleset_name`. The simulation reads
-that key once in the same pass. It selects `sim_ruleset6_export`
-or `sim_ruleset5_export` when `name` matches. A missing key exits
-the process.
-Any other name exits the process. The master requires the key
+that key once in the same pass. It calls `sim_ruleset6_export`
+when the name is `ruleset6`. A missing key exits the process.
+Any other name exits the process. A later ruleset is another
+export beside that call. The master requires the key
 before it spawns. The hook table is `docs/architecture/ruleset.md`
 in the protocol repository. The ruleset body is the ruleset
 repository. The keys and the sample file are
@@ -87,11 +87,10 @@ Once the arguments are accepted, it writes one line per ruleset
 export this binary links: `ruleset: <name> abi <version>`. The
 name and the version come from that export. It then writes the
 layout magics and versions it was built with.
-`PROTO_LAYOUT_VERSION`, `PROTO_STORE5_MAGIC` and
-`PROTO_STORE5_VERSION`, `PROTO_MAP5_MAGIC` and
-`PROTO_MAP5_VERSION`, `PROTO_OBJ5_MAGIC` and
-`PROTO_OBJ5_VERSION`, then the same three for STR6, MAP6, and
-OBJ6, then `PROTO_MAP_VERSION`, `PROTO_VIEW_MAGIC`,
+`PROTO_LAYOUT_VERSION`, `PROTO_STORE6_MAGIC` and
+`PROTO_STORE6_VERSION`, `PROTO_MAP6_MAGIC` and
+`PROTO_MAP6_VERSION`, `PROTO_OBJ6_MAGIC` and
+`PROTO_OBJ6_VERSION`, then `PROTO_MAP_VERSION`, `PROTO_VIEW_MAGIC`,
 `PROTO_QUEUE_MAGIC`, and `PROTO_CONTROL_REGION_MAGIC`. A magic
 is the four characters of its value. Stdout and stderr are
 line-buffered, so those lines reach the log as they are written.
@@ -159,7 +158,7 @@ Communication copies one image while `sequence` is even and
 unchanged across the copy. The slot fields are
 `protocol/docs/architecture/control-region.md`. The selected
 ruleset chooses the image bytes. Ruleset 6 publishes a MAP6 image
-of the whole world. Ruleset 5 publishes a MAP5 image.
+of the whole world. The trailer symbols are `proto_map6_*`.
 
 
 Persistence
@@ -180,62 +179,50 @@ snapshot already queued, then the process exits. A crash loses a
 change that has not been flushed. The next start loads the last
 complete file. MySQL is not on this path.
 
-Ruleset 6 writes one STR6 file. Ruleset 5 writes one STR5 file.
-What those files contain is the ruleset note.
+Ruleset 6 writes one STR6 file. What that file contains is the
+ruleset note.
 
 
-`ruleset_name` selects the export. Ruleset 6's store and predicates
-are `ruleset/docs/architecture/ruleset6.md`. Communication extracts
-the 9×9. The paragraphs from here through the Ruleset 5 image
-describe the store this process still loads when the name is
-`ruleset5`.
-
-ruleset5 is one 10 by 10 chunk and one world thread. Load reads
-one `STR5` file at the map path. The cells section is `MAP5`,
-version 6. The header is 32 bytes. The count word in that section
-is reserved and zero, and no objects follow the cells. The entity
-section is `OBJ5`, version 5. `MAP1`, `MAP2`, and a raw `MAP5`
-file are not accepted. A missing path fails the load. A cells
-section whose version is not 6 fails the load with `bad image`.
-Entities come from the entity section. The published generation
-is the newer of the two sections. The file write is Persistence
-above.
-
-The ruleset5 test loads
-`/home/gamed/testgame5/sim/testgame5_10x10.str` and does not
-rewrite it. That file is 1840 bytes. The cells section is 1632
-bytes at offset 64. The entity section is 144 bytes at offset
-1696, and it has no vital or identity components.
+`ruleset_name` selects the export. This process calls
+`sim_ruleset6_export` when the name is `ruleset6`. Any other name
+is refused. A later ruleset is another export beside that call.
+The store and the predicates are
+`ruleset/docs/architecture/ruleset6.md`. Communication extracts
+the centered 9×9. Load reads one `STR6` file at the map path.
+The cells section is `MAP6`, version 1. The entity section is
+`OBJ6`, version 1. Each entity is a `proto_obj6_entity` prefix
+and `PROTO_COMP_*` records. A missing path fails the load. The world thread is `ruleset6_tick`.
 
 Entities live in a sparse set private to this process. The dense
 index is not the published id. A player id is
 `PROTO_PLAYER_OBJECT_BASE` plus the account. Components are
 position, kind, name, quantity, capacity, inventory (eight entity
-ids, one level), and account. The account component is `OBJ5`
-type 7, a `uint64`. Living agents may also carry vitals, type 8,
+ids, one level), and account. The account component is `PROTO_COMP_ACCOUNT`,
+type 7, a `uint64`. Living bodies also carry vitals, type 8,
 four bytes (health, thirst, hunger, reserved, each vital 0
 through 100), and identity, type 9, 56 bytes. The two are stored
-together or not at all. A version-5 entity with neither loads.
-A version-5 entity with only one fails the load. Deer, halls,
-meat, terrain, and a corpse do not carry them. Load puts an
+together or not at all. An entity with neither loads.
+An entity with only one fails the load. A hall, an item, and a
+corpse do not carry them. Load puts an
 account entity in the account table.
 Kind stays the designation. An account-to-player table answers in
 constant time. Lookups are by id, by cell, and by component.
 The mask bits are `ECS_VITALS` and `ECS_IDENTITY`. The columns
 exist on every slot and stay unused unless both bits are set.
-`OBJ5` stays version 5. `STR5` stays version 1. `MAP5` stays
-version 6. There is no converter for these components.
+The store magic is `OBJ6`.
+There is no converter for these components.
 Only the world thread mutates the set. A contained item has no
 position, so it is absent from the object list and from the name
 table. Publish and the file write are the headings above. This
-image is magic `MAP5`, version 6. After 256 object slots, a
+image is magic `MAP6`. After 256 object slots, a
 trailer holds `sim_tick`, a component summary, 256 result
 records, a fixed affordance block of 128 actor rows and 16
 actions, and a cargo block of every player pack.
-`PROTO_MAP5_CARGO_PACKS` and `ECS_ACCT_CAP` are both 128.
+The trailer symbols are `proto_map6_*`.
+`PROTO_MAP6_CARGO_PACKS` and `ECS_ACCT_CAP` are both 128.
 
 The affordance map is a derived cache on this thread. It is not
-in the ECS and it is not written to the MAP5 or OBJ5 file. Each
+in the ECS and it is not written to the STR6 file. Each
 actor row is an action id and the targets that looked legal.
 Movement targets are destination cells. A registered predicate
 is the only enterability check: the cell exists, terrain is not
@@ -253,7 +240,7 @@ ENTER creates the player on the first enterable cell, kind 30,
 name `player`, and stores the account component, including an
 empty inventory. The world thread copies `session.enter` under
 the session mutex when the dequeued slot is ENTER, passes it to
-`ruleset5_note_enter`, applies the slot, and then clears that
+`ruleset6_note_enter`, applies the slot, and then clears that
 copy. A spawn length of 0 uses the first enterable cell. Otherwise
 the string is exactly `x:<int> y:<int>`, one space, an optional
 minus, and no trailing bytes. A parse failure, a missing cell,
@@ -321,8 +308,7 @@ of 1 carries the unit or player `actor_id` and `caste_id`.
 56-byte identity record and is 0. The published image stride
 is unchanged.
 
-`release_actor` is not called from a tick or from an action. The
-test calls it. It removes the account-table entry and the account
+`release_actor` is not called from a tick or from an action. It removes the account-table entry and the account
 component, clears the player bit and both agent bits, zeroes the
 vital and identity columns, and appends `PROTO_RESULT_RELEASED`.
 Position, designation, name, and inventory stay. The remaining
@@ -332,9 +318,6 @@ still forwarded to the matching observer. Unit death is not this
 hook. A body that carries a caste unit `actor_id` is removed by
 the destroy path and reported on that caste's system frame. See
 `agent-spawn.md`.
-
-ruleset5 reads `MAP5` and `OBJ5` itself. `MAP1` and `MAP2` are
-refused.
 
 Those threads hand plain records to the logging thread. They do not
 hold the database connection. The signal thread does not touch the
