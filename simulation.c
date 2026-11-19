@@ -5,10 +5,11 @@
  * store-releases ready. It keeps that mapping. One world thread
  * drains every session queue and calls the ruleset's apply. It is
  * the only writer of the map cache. The map memfd holds three
- * copies. ruleset5 increases generation once when the tick
- * closes. flush=on copies the cells and the entities on this
- * thread, and a flush thread writes that one STR5 file: temp,
- * fsync, rename over the map path. flush=off does not start that
+ * copies. The world thread is ruleset6_tick. It increases
+ * generation once when the tick closes. flush=on copies the
+ * cells and the entities on this thread, and a flush thread
+ * writes that one STR6 file: temp, fsync, rename over the map
+ * path. flush=off does not start that
  * thread and does not write a file. A missing flush key is off.
  * The value objects is not accepted. pause=off and a missing pause
  * key leave the tick running. pause=on lets any player pause.
@@ -27,7 +28,6 @@
 
 #include "map/map.h"
 #include "region/region.h"
-#include "rulesets/ruleset5.h"
 #include "rulesets/ruleset6.h"
 #include "view/view.h"
 
@@ -60,7 +60,7 @@ static void *ruleset_state;
 /* Three images in one memfd. The world thread copies Front onto
  * Back, applies there, then rotates under the seqlock. The
  * critical section stores front_offset only. flush_mode 0 writes
- * nothing. 1 writes one STR5 file of cells and entities. MySQL
+ * nothing. 1 writes one STR6 file of cells and entities. MySQL
  * stays on the logging thread.
  */
 enum {
@@ -196,11 +196,7 @@ static void enqueue_world_start(void)
 	uint64_t world = 0;
 	const char *detail;
 
-	if (active_ruleset != NULL && active_ruleset->name != NULL &&
-	    strcmp(active_ruleset->name, "ruleset6") == 0)
-		ruleset6_clock(&tick, &gen, &world);
-	else
-		ruleset5_clock(&tick, &gen, &world);
+	ruleset6_clock(&tick, &gen, &world);
 	memset(&ev, 0, sizeof ev);
 	ev.kind = (uint16_t)SIM_EVENT_WORLD_START;
 	ev.sim_tick = tick;
@@ -294,7 +290,6 @@ static void note_magic(const char *name, uint32_t magic)
 static void note_build(void)
 {
 	const struct sim_ruleset *linked[] = {
-		sim_ruleset5_export(),
 		sim_ruleset6_export(),
 	};
 	size_t i;
@@ -308,12 +303,6 @@ static void note_build(void)
 			note("ruleset: %s abi %u\n", rs->name, rs->version);
 	}
 	note("PROTO_LAYOUT_VERSION %u\n", PROTO_LAYOUT_VERSION);
-	note_magic("PROTO_STORE5_MAGIC", PROTO_STORE5_MAGIC);
-	note("PROTO_STORE5_VERSION %u\n", PROTO_STORE5_VERSION);
-	note_magic("PROTO_MAP5_MAGIC", PROTO_MAP5_MAGIC);
-	note("PROTO_MAP5_VERSION %u\n", PROTO_MAP5_VERSION);
-	note_magic("PROTO_OBJ5_MAGIC", PROTO_OBJ5_MAGIC);
-	note("PROTO_OBJ5_VERSION %u\n", PROTO_OBJ5_VERSION);
 	note_magic("PROTO_STORE6_MAGIC", PROTO_STORE6_MAGIC);
 	note("PROTO_STORE6_VERSION %u\n", PROTO_STORE6_VERSION);
 	note_magic("PROTO_MAP6_MAGIC", PROTO_MAP6_MAGIC);
@@ -343,19 +332,10 @@ static int ruleset_ok(const struct sim_ruleset *ruleset, const char *name)
 static const struct sim_ruleset *match_ruleset(const char *name)
 {
 	const struct sim_ruleset *ruleset6 = sim_ruleset6_export();
-	const struct sim_ruleset *ruleset5 = sim_ruleset5_export();
 
 	if (ruleset_ok(ruleset6, name))
 		return ruleset6;
-	if (ruleset_ok(ruleset5, name))
-		return ruleset5;
 	return NULL;
-}
-
-static int using_ruleset6(void)
-{
-	return active_ruleset != NULL && active_ruleset->name != NULL &&
-	       strcmp(active_ruleset->name, "ruleset6") == 0;
 }
 
 static int write_full(int fd, const void *buf, size_t n)
@@ -526,7 +506,7 @@ static void sync_back(void)
 	ruleset_state = map_slot[map_back];
 }
 
-/* Queue one STR5 image. The caller owns the buffer until this
+/* Queue one STR6 image. The caller owns the buffer until this
  * function returns. NULL means the file has nothing new. A queued
  * buffer belongs to the flush thread.
  */
@@ -1488,7 +1468,7 @@ static void *logging_thread(void *unused)
  * publish, and only when that publish stored front_offset, so a
  * waiter observes the new Front.
  */
-static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
+static int ruleset6_tick(struct proto_control_region *region, uint32_t *cursor)
 {
 	uint32_t limit[PROTO_CONTROL_REGION_SESSION_CAP];
 	uint32_t local[PROTO_CONTROL_REGION_SESSION_CAP];
@@ -1576,12 +1556,8 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 				if (tracked && again && slot.actor_id != 0) {
 					local[s]++;
 					chunk = ruleset_state;
-					if (chunk != NULL && map_stride > 0) {
-						if (using_ruleset6())
-							ruleset6_drop_duplicate(chunk, &slot);
-						else
-							ruleset5_drop_duplicate(chunk, &slot);
-					}
+					if (chunk != NULL && map_stride > 0)
+						ruleset6_drop_duplicate(chunk, &slot);
 					applied_n++;
 					any = 1;
 					found = 1;
@@ -1592,49 +1568,27 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 				    seen_n < (uint32_t)(sizeof seen / sizeof seen[0]))
 					seen[seen_n++] = slot.actor_id;
 			}
-			if (using_ruleset6()) {
-				if (have_enter)
-					ruleset6_note_enter(&entered);
-				else
-					ruleset6_note_enter(NULL);
-			} else if (have_enter)
-				ruleset5_note_enter(&entered);
+			if (have_enter)
+				ruleset6_note_enter(&entered);
 			else
-				ruleset5_note_enter(NULL);
+				ruleset6_note_enter(NULL);
 			local[s]++;
 			chunk = ruleset_state;
 			if (slot.action_id == (uint16_t)PROTO_ACTION_CAPABILITY && !have_cap) {
-				if (chunk != NULL && map_stride > 0) {
-					if (using_ruleset6())
-						ruleset6_drop_duplicate(chunk, &slot);
-					else
-						ruleset5_drop_duplicate(chunk, &slot);
-				}
+				if (chunk != NULL && map_stride > 0)
+					ruleset6_drop_duplicate(chunk, &slot);
 			} else if (chunk != NULL && map_stride > 0 && have_cap) {
-				if (using_ruleset6())
-					ruleset6_apply_capability(chunk, &slot, cap_annex.bytes,
-								  cap_annex.nbytes);
-				else
-					ruleset5_apply_capability(chunk, &slot, cap_annex.bytes,
-								  cap_annex.nbytes);
-				if (using_ruleset6())
-					ruleset6_note_enter(NULL);
-				else
-					ruleset5_note_enter(NULL);
+				ruleset6_apply_capability(chunk, &slot, cap_annex.bytes,
+							  cap_annex.nbytes);
+				ruleset6_note_enter(NULL);
 			} else if (chunk != NULL && map_stride > 0 && active_ruleset != NULL &&
 				   active_ruleset->apply != NULL) {
 				active_ruleset->apply(chunk, &slot);
-				if (using_ruleset6())
-					ruleset6_note_enter(NULL);
-				else
-					ruleset5_note_enter(NULL);
+				ruleset6_note_enter(NULL);
 				if (slot.action_id == (uint16_t)PROTO_ACTION_SCAN) {
 					struct proto_scan_text scan;
 
-					if (using_ruleset6())
-						ruleset6_take_scan(&scan);
-					else
-						ruleset5_take_scan(&scan);
+					ruleset6_take_scan(&scan);
 					if (pthread_mutex_lock(&session->mu) == 0) {
 						session->scan = scan;
 						pthread_mutex_unlock(&session->mu);
@@ -1663,12 +1617,8 @@ static int ruleset5_tick(struct proto_control_region *region, uint32_t *cursor)
 		struct proto_action end;
 
 		if (region != NULL &&
-		    __atomic_exchange_n(&region->reserved1, 0u, __ATOMIC_ACQ_REL) != 0) {
-			if (using_ruleset6())
-				ruleset6_request_full();
-			else
-				ruleset5_request_full();
-		}
+		    __atomic_exchange_n(&region->reserved1, 0u, __ATOMIC_ACQ_REL) != 0)
+			ruleset6_request_full();
 		memset(&end, 0, sizeof end);
 		active_ruleset->apply(ruleset_state, &end);
 	}
@@ -1705,7 +1655,7 @@ static void *world_thread(void *arg)
 	uint32_t cursor = 0;
 
 	for (;;) {
-		if (ruleset5_tick(region, &cursor) != 0)
+		if (ruleset6_tick(region, &cursor) != 0)
 			break;
 	}
 	return NULL;
@@ -1797,9 +1747,7 @@ int main(int argc, char **argv)
 		return 1;
 	if (trace_config)
 		filter_mode = SIM_TRACE_ALL;
-	ruleset5_set_log(enqueue_event);
 	ruleset6_set_log(enqueue_event);
-	ruleset5_set_trace(trace_config);
 	ruleset6_set_trace(trace_config);
 	if (mysql_library_init(0, NULL, NULL) != 0) {
 		note("mysql init failed\n");
