@@ -50,7 +50,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SIM_CNF "/etc/gamed/simulation.cnf"
+static const char *sim_cnf = "/etc/gamed/simulation.cnf";
 
 static const char *game_database;
 static struct proto_control_region *control_region;
@@ -269,7 +269,8 @@ static void usage(void)
 {
 	note(
 		"usage: simulation --supervisor-fd 3 --control-fd 4 "
-		"[--map-fd 5 --map PATH] --database NAME --config PATH\n");
+		"[--map-fd 5 --map PATH] --database NAME --config PATH "
+		"[--cnf PATH]\n");
 }
 
 /* Four characters of a PROTO_FOURCC, in wire order. */
@@ -752,7 +753,7 @@ static MYSQL *open_db(void)
 	db = mysql_init(NULL);
 	if (db == NULL)
 		return NULL;
-	mysql_options(db, MYSQL_READ_DEFAULT_FILE, SIM_CNF);
+	mysql_options(db, MYSQL_READ_DEFAULT_FILE, sim_cnf);
 	mysql_options(db, MYSQL_READ_DEFAULT_GROUP, "client");
 	mysql_options(db, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
 	if (mysql_real_connect(db, NULL, NULL, NULL, game_database, 0, NULL, 0) == NULL) {
@@ -1729,6 +1730,8 @@ int main(int argc, char **argv)
 			database = argv[++i];
 		} else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
 			config = argv[++i];
+		} else if (strcmp(argv[i], "--cnf") == 0 && i + 1 < argc) {
+			sim_cnf = argv[++i];
 		} else {
 			usage();
 			return 2;
