@@ -214,12 +214,12 @@ There is no converter for these components.
 Only the world thread mutates the set. A contained item has no
 position, so it is absent from the object list and from the name
 table. Publish and the file write are the headings above. This
-image is magic `MAP6`. After 256 object slots, a
-trailer holds `sim_tick`, a component summary, 256 result
-records, a fixed affordance block of 128 actor rows and 16
+image is magic `MAP6`. After 512 object slots, a
+trailer holds `sim_tick`, a component summary, 512 result
+records, a fixed affordance block of 256 actor rows and 16
 actions, and a cargo block of every player pack.
 The trailer symbols are `proto_map6_*`.
-`PROTO_MAP6_CARGO_PACKS` and `ECS_ACCT_CAP` are both 128.
+`PROTO_MAP6_CARGO_PACKS` is 256. `ECS_ACCT_CAP` is 128.
 
 The affordance map is a derived cache on this thread. It is not
 in the ECS and it is not written to the STR6 file. Each
