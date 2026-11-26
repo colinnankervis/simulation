@@ -889,7 +889,10 @@ static void high_fields(const struct sim_event *ev, char *action, size_t action_
 	case SIM_EVENT_ENTITY_RELEASED:
 		if (ev->have_detail)
 			snprintf(action, action_n, "%s", ev->detail);
-		if (ev->have_entity) {
+		if (ev->have_target) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->target_id);
+			*have_target = 1;
+		} else if (ev->have_entity) {
 			snprintf(target, target_n, "%llu", (unsigned long long)ev->entity_id);
 			*have_target = 1;
 		}
@@ -924,15 +927,18 @@ static void high_fields(const struct sim_event *ev, char *action, size_t action_
 		break;
 	case SIM_EVENT_VITALS_CHANGE:
 		snprintf(action, action_n, "vitals");
-		if (ev->have_entity) {
+		if (ev->have_target) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->target_id);
+			*have_target = 1;
+		} else if (ev->have_entity) {
 			snprintf(target, target_n, "%llu", (unsigned long long)ev->entity_id);
 			*have_target = 1;
 		}
 		break;
 	case SIM_EVENT_FIRST_CONTACT:
 		snprintf(action, action_n, "contact");
-		if (ev->have_entity) {
-			snprintf(target, target_n, "%llu", (unsigned long long)ev->entity_id);
+		if (ev->have_target) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->target_id);
 			*have_target = 1;
 		}
 		break;
@@ -957,7 +963,10 @@ static void high_fields(const struct sim_event *ev, char *action, size_t action_
 		break;
 	case SIM_EVENT_POSITION_SETTLED:
 		snprintf(action, action_n, "move");
-		if (ev->have_entity) {
+		if (ev->have_target) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->target_id);
+			*have_target = 1;
+		} else if (ev->have_entity) {
 			snprintf(target, target_n, "%llu", (unsigned long long)ev->entity_id);
 			*have_target = 1;
 		}
@@ -969,7 +978,10 @@ static void high_fields(const struct sim_event *ev, char *action, size_t action_
 	case SIM_EVENT_DEATH:
 		if (ev->have_detail)
 			snprintf(action, action_n, "%s", ev->detail);
-		if (ev->have_entity) {
+		if (ev->have_target) {
+			snprintf(target, target_n, "%llu", (unsigned long long)ev->target_id);
+			*have_target = 1;
+		} else if (ev->have_entity) {
 			snprintf(target, target_n, "%llu", (unsigned long long)ev->entity_id);
 			*have_target = 1;
 		}
@@ -1053,7 +1065,7 @@ static int insert_event(MYSQL *db, MYSQL_STMT **slot, const char *sql_fmt,
 			 const struct sim_event *ev)
 {
 	MYSQL_STMT *st;
-	MYSQL_BIND bind[23];
+	MYSQL_BIND bind[24];
 	char action[32];
 	char target_text[64];
 	char outcome[32];
@@ -1079,6 +1091,7 @@ static int insert_event(MYSQL *db, MYSQL_STMT **slot, const char *sql_fmt,
 	char caste_null;
 	char target_actor_null;
 	char entity_kind_null;
+	char resource_kind_null;
 	char xy_null;
 	char amount_null;
 	char source_null;
@@ -1092,6 +1105,7 @@ static int insert_event(MYSQL *db, MYSQL_STMT **slot, const char *sql_fmt,
 	uint64_t target_actor;
 	uint32_t target_kind;
 	uint32_t entity_kind;
+	uint32_t resource_kind;
 	int32_t x;
 	int32_t y;
 	int32_t amount;
@@ -1118,6 +1132,7 @@ static int insert_event(MYSQL *db, MYSQL_STMT **slot, const char *sql_fmt,
 	caste = ev->caste_id;
 	target_actor = ev->target_actor_id;
 	entity_kind = ev->entity_kind;
+	resource_kind = ev->resource_kind;
 	x = ev->x;
 	y = ev->y;
 	amount = ev->amount;
@@ -1137,6 +1152,7 @@ static int insert_event(MYSQL *db, MYSQL_STMT **slot, const char *sql_fmt,
 	caste_null = ev->have_caste ? 0 : 1;
 	target_actor_null = ev->have_target_actor ? 0 : 1;
 	entity_kind_null = ev->have_entity_kind ? 0 : 1;
+	resource_kind_null = ev->have_resource_kind ? 0 : 1;
 	xy_null = ev->have_xy ? 0 : 1;
 	amount_null = ev->have_amount ? 0 : 1;
 	source_null = ev->have_source ? 0 : 1;
@@ -1159,18 +1175,19 @@ static int insert_event(MYSQL *db, MYSQL_STMT **slot, const char *sql_fmt,
 	bind_u64(&bind[11], &target_actor, &target_actor_null);
 	bind_u64(&bind[12], &entity, &entity_null);
 	bind_u32(&bind[13], &entity_kind, &entity_kind_null);
-	bind_i32(&bind[14], &x, &xy_null);
-	bind_i32(&bind[15], &y, &xy_null);
-	bind_i32(&bind[16], &amount, &amount_null);
-	bind_str(&bind[17], source, &source_len, &source_null);
-	bind_str(&bind[18], ev->old_value, &old_len, &old_null);
-	bind_str(&bind[19], ev->new_value, &new_len, &new_null);
-	bind_str(&bind[20], ev->detail, &detail_len, &detail_null);
-	bind_str(&bind[21], outcome, &outcome_len, NULL);
-	memset(&bind[22], 0, sizeof bind[22]);
-	bind[22].buffer_type = MYSQL_TYPE_TINY;
-	bind[22].buffer = &rank;
-	bind[22].is_unsigned = 1;
+	bind_u32(&bind[14], &resource_kind, &resource_kind_null);
+	bind_i32(&bind[15], &x, &xy_null);
+	bind_i32(&bind[16], &y, &xy_null);
+	bind_i32(&bind[17], &amount, &amount_null);
+	bind_str(&bind[18], source, &source_len, &source_null);
+	bind_str(&bind[19], ev->old_value, &old_len, &old_null);
+	bind_str(&bind[20], ev->new_value, &new_len, &new_null);
+	bind_str(&bind[21], ev->detail, &detail_len, &detail_null);
+	bind_str(&bind[22], outcome, &outcome_len, NULL);
+	memset(&bind[23], 0, sizeof bind[23]);
+	bind[23].buffer_type = MYSQL_TYPE_TINY;
+	bind[23].buffer = &rank;
+	bind[23].is_unsigned = 1;
 	if (mysql_stmt_bind_param(st, bind) != 0 || mysql_stmt_execute(st) != 0) {
 		note("log: %s\n", mysql_stmt_error(st));
 		return -1;
@@ -1184,9 +1201,9 @@ static int insert_high(MYSQL *db, const struct sim_event *ev)
 		"INSERT INTO `%s`.simulation_log "
 		"(sim_tick, generation, world_version, event_kind, actor_id, caste_id, action, "
 		"action_id, target, target_id, target_kind, target_actor_id, entity_id, "
-		"entity_kind, x, y, amount, source, old_value, new_value, detail, outcome, "
-		"log_rank) "
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+		"entity_kind, resource_kind, x, y, amount, source, old_value, new_value, detail, "
+		"outcome, log_rank) "
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 	return insert_event(db, &log_stmt, sql_fmt, ev);
 }
@@ -1197,9 +1214,9 @@ static int insert_trace(MYSQL *db, const struct sim_event *ev)
 		"INSERT INTO `%s`.simulation_trace "
 		"(sim_tick, generation, world_version, event_kind, actor_id, caste_id, action, "
 		"action_id, target, target_id, target_kind, target_actor_id, entity_id, "
-		"entity_kind, x, y, amount, source, old_value, new_value, detail, outcome, "
-		"log_rank) "
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+		"entity_kind, resource_kind, x, y, amount, source, old_value, new_value, detail, "
+		"outcome, log_rank) "
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 	if (ev->kind == (uint16_t)SIM_EVENT_LOG_DROP)
 		return 0;
