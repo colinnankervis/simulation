@@ -236,8 +236,8 @@ that flag. Registering those predicates does not change the
 layout. `legal_actions` reads the published block and returns
 ids that have a target, in registration order.
 
-ENTER creates the player on the first enterable cell, kind 30,
-name `player`, and stores the account component, including an
+ENTER creates the player on the first enterable cell, designation
+30, name `player`, and stores the account component, including an
 empty inventory. The world thread copies `session.enter` under
 the session mutex when the dequeued slot is ENTER, passes it to
 `ruleset6_note_enter`, applies the slot, and then clears that
@@ -255,16 +255,20 @@ a player stays 0. A stored identity copies `caste_id` and does
 not copy `family_id`. Script
 login does not `ENTER`. A player `actor_id` is the wire account
 id when the annex supplies one, and otherwise the action's actor
-id. A unit is not planted by ENTER. Birth, still opcode 20, sets
-kind 50, 40, or 30, identity kind agent, `actor_id` to
-`PROTO_UNIT_ACTOR_BASE` plus the object id, `caste_id`, and
-`owner_account`. Create,
+id. A unit is not planted by ENTER. Birth, still opcode 20, accepts
+living deer 50, unit 40, or player 30. All three store identity
+agent, `actor_id` `PROTO_UNIT_ACTOR_BASE` plus the object id,
+`caste_id`, and `owner_account`. Designation 30 on that path is
+the player designation. It is not an entered player and it is not
+`ECS_PLAYER`. An entered player is also designation 30, with
+identity player. Death of designation 30 writes corpse 31 either
+way. Create,
 harvest, and meat do not set these bits. Deer never receives
 them. A second ENTER leaves that player where it is and refreshes
 the game-master bit. Stored vitals and identity on that body are
 left alone, so a saved player that has neither component stays
-that way until the body is destroyed and enters again. A kind-30
-body that no login owns, whose identity `actor_id` is the
+that way until the body is destroyed and enters again. A player body of designation 30
+that no login owns, whose identity `actor_id` is the
 entering account, is claimed in place. The cell, the object id,
 the vitals, and the identity stay. The planted body has no
 inventory component, and a save of that unclaimed body does not
@@ -277,7 +281,7 @@ When the number of positioned players is already the actor-row
 cap, ENTER returns `FULL` and does not spawn. With `flush=off`,
 LEAVE destroys the player and the items still in its inventory.
 With `flush=on`, LEAVE keeps the entity, so the next login finds
-the same account, the same object id, and kind 30 at the saved cell.
+the same account, the same object id, and designation 30 at the saved cell.
 W, A, S, and D step one cell. The callback checks the published
 map. A destination that is not listed returns
 `PROTO_RESULT_NOT_AFFORDED` and does not move. A listed
@@ -345,8 +349,9 @@ written on SIGTERM. `log_drop` is written only on `simulation_log`.
 Rank comes from `sim_event_rank` of the whole event. Rank 1 is the
 world, the session, the season, a battle, and first contact. Rank
 2 is created, destroyed, released, `log_drop`, birth, and death.
-Rank 3 is a harvest or a deposit: the amount, the resource kind,
-the body it left, and the body that received it. The meat's
+Rank 3 is a harvest, a deposit, or a withdraw flow: `resource_kind`,
+`amount`, the body the resource left, and the body that received it. The
+column roles are the historian schema note. The meat's
 `entity_created` row stays rank 2 and is not a second score. Rank
 4 is `command_rejected` for harvest or deposit. Rank 5 is a terrain
 edit (`command_accepted`, detail `terrain`). Rank 6 is unused.
