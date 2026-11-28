@@ -291,7 +291,7 @@ DEPOSIT is action id 10. Harvest is offered when its predicate
 accepts the deer. Deposit is offered when exactly one hall is in
 range and at least one carried item would be accepted. The
 command `target_id` is that item. Harvest takes one from a deer
-(kind 10) within Chebyshev distance 1 and appends a contained
+(kind 51) within Chebyshev distance 1 and appends a contained
 meat item (kind 11, no position). When that quantity reaches 0,
 the deer body is destroyed. Deposit removes that id from the
 player list, appends it to the hall, and adds that item's
