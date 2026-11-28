@@ -255,10 +255,10 @@ a player stays 0. A stored identity copies `caste_id` and does
 not copy `family_id`. Script
 login does not `ENTER`. A player `actor_id` is the wire account
 id when the annex supplies one, and otherwise the action's actor
-id. A unit is not planted by ENTER. Birth, still opcode 20, accepts
-living deer 50, unit 40, or player 30. All three store identity
-agent, `actor_id` `PROTO_UNIT_ACTOR_BASE` plus the object id,
-`caste_id`, and `owner_account`. Designation 30 on that path is
+id. A unit is not planted by ENTER. Birth, still opcode 20, accepts any designation except 0 and
+still attaches a mind: identity agent, `actor_id`
+`PROTO_UNIT_ACTOR_BASE` plus the object id, `caste_id`, and
+`owner_account`. Designation 30 on that path is
 the player designation. It is not an entered player and it is not
 `ECS_PLAYER`. An entered player is also designation 30, with
 identity player. Death of designation 30 writes corpse 31 either
