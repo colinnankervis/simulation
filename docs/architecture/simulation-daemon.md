@@ -385,3 +385,88 @@ inserts one row into `admin_log` when a new threshold is recorded.
 The producer path only updates `max_occupancy`; the logger owns
 threshold logic and the database write. See
 `protocol/docs/architecture/control-region.md`.
+
+
+Scaffold (unbuilt)
+------------------
+
+This version remains one world thread, one map memfd on fd 5, and
+one STR6 file. The scaffold phase does not replace those sentences
+until it is built. The shared layout is
+`protocol/docs/architecture/scaffold.md`. The leaf store and
+`generate` are `ruleset/docs/architecture/map6.md`.
+
+The process maps the scaffold read-write and the queue slab
+read-write. It `ftruncate`s both before ready. It loads each
+`leaf/<index>.str` that exists and leaves the others absent. It
+does not generate at startup.
+
+A fixed pool of workers drains the leaf queues. The first fixture
+runs two workers on a 2×2 of 200×200 leaves, two branches of two
+leaves. One worker owns many leaves. The mask in the scaffold is
+the owner id of every leaf. Communication still enqueues on the
+leaf queue. It does not choose the worker except to wake the owner
+it read.
+
+A worker snapshots its work list for the whole of the local phase
+and the arrival phase. A neighbor with the same owner is applied
+in the local phase. A neighbor with another owner is a cut. The
+source records a departure during local. The destination's owner
+applies it during arrival, after the source has published
+local-complete for that leaf's tick. The actor is in neither image
+between those publishes. A command still queued on the old leaf
+completes as the session-local wrong-leaf status and is not
+applied. Two crossings of one edge in the same tick are both
+admitted. Neither worker locks the other leaf.
+
+The worker waits only for the owners of its foreign neighbors.
+A worker with no foreign neighbor does not wait. A leaf tick
+increments when that leaf's arrival finishes. `paused` stays one
+word. A paused worker publishes local-complete and does not
+advance leaf ticks.
+
+The balancer runs about once a second of wall time. Load is
+local-phase time over that window. It also reads wait time and,
+per leaf, commands applied, actors present, and foreign arrivals.
+It posts a release request. The current owner is the only writer
+of that leaf's owner word, and it writes the word after arrival
+and before the next local phase. A full adopt inbox leaves the
+owner unchanged. A leaf released in the current window is not
+moved again until the next window. One worker receives at most
+one move per decision.
+
+The rules, in order, are these. Wait time above local-phase time
+on a cut moves the lighter side onto the heavier owner. The
+busiest worker more than twice the lightest, with a shared
+border, moves about half the excess onto the lightest neighbor
+worker and stays at least as busy as that receiver. A busy branch
+with no lighter neighbor may seed an idle worker with that whole
+branch. The move is a whole branch, or a connected strip along
+the shared border. The donor's remainder stays connected. An
+enclave is refused. Pause posts nothing. Cold start packs whole
+branches across the pool.
+
+Flush stays one thread. After a worker publishes a dirty leaf it
+hands the ruleset's STR6 buffer to that thread and does not wait
+for the `fsync`. One pending buffer per leaf. A newer copy
+replaces an unwritten older one. The thread writes
+`leaf/<index>.str.tmp`, fsyncs, renames it over the leaf path, and
+fsyncs the parent directory. `flush=off` writes nothing. Shutdown
+writes the buffers already queued.
+
+A body that enters a leaf posts one generate job for each absent
+neighbor. A background thread, not a worker, calls `generate` into
+a private buffer. The leaf's owner installs that buffer at its next
+phase boundary, publishes, sets `present`, and marks the leaf
+dirty. A second job for a leaf that is queued, present, or already
+on disk is dropped. A crossing that arrives before the buffer is
+ready waits for that one job, then admits. A leaf with a file is
+loaded and is not generated. The generator is the ruleset export.
+This process does not link `map_creator`.
+
+The decide function is tested with the counters as inputs, on the
+2×2 adjacency, with no threads and no sleep. The phase machine is
+tested with real worker threads, a malloc'd mask, and scripted
+queues, with no STR6. One daemon smoke loads the 2×2 fixture and
+checks that a same-leaf step renames one file and a crossing
+renames the source file and then the destination.

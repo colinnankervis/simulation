@@ -12,6 +12,10 @@ The selected ruleset publishes the whole world. This process copies that image i
 
 Belief maps are not this process. Communication owns them. The message process stores no map. Family fields on the object record are `ruleset/docs/architecture/map6.md`.
 
+## Scaffold (unbuilt)
+
+Publish and flush of one leaf, the worker pool, and the background fill are `simulation-daemon.md`. The store directory and `generate` are `ruleset/docs/architecture/map6.md`. The memfd layout is `protocol/docs/architecture/scaffold.md`.
+
 ## Delta vs full
 
 Emit a delta when the change set inside the window is small. Emit a full chunk on connect, on request, or when the delta would be larger than the chunk. Deltas still name base_world_version and apply only inside the matching geometry.
