@@ -1,0 +1,2609 @@
+/* Workers over the scaffold memfd and the queue slab.
+ * generate returns a buffer. Only the flush thread writes a leaf file.
+ * decide is pure. Cold start is not a decide() call.
+ */
+
+#include "scaffold.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { DIR_N = 0, DIR_E = 1, DIR_S = 2, DIR_W = 3 };
+enum { GEN_IDLE = 0, GEN_QUEUED = 1, GEN_BUSY = 2, GEN_READY = 3 };
+enum { CROSS_EMPTY = 0, CROSS_HELD = 1, CROSS_READY = 2 };
+
+#define SIM_CROSS_CAP 64
+#define SIM_ATTACH_CAP 32
+#define SIM_MS 1000000ull
+
+struct leaf_rt {
+	void *world;
+	uint64_t image_bytes;
+	int present;
+	int on_disk;
+	uint32_t tick_commands;
+	uint32_t tick_arrivals;
+	uint32_t tick_edge[4];
+};
+
+struct cross_slot {
+	int state;
+	uint32_t src;
+	uint32_t dst;
+	int32_t x;
+	int32_t y;
+	int32_t back_x;
+	int32_t back_y;
+	uint32_t src_owner;
+	struct ruleset6_body body;
+};
+
+struct sim_runtime {
+	struct sim_fns fns;
+	void (*admin)(const char *region, uint32_t current, uint32_t max_occ, void *ud);
+	void *admin_ud;
+	void (*note)(const char *line);
+	struct proto_control_region *region;
+	int flush_on;
+	int stub;
+	int scaffold_fd;
+	int queue_fd;
+	void *base;
+	size_t base_bytes;
+	struct proto_queue_slab *slab;
+	size_t slab_bytes;
+	struct proto_scaffold_leaf *dir;
+	uint32_t stride;
+	uint64_t seed;
+	char store[PATH_MAX];
+	struct leaf_rt leaf[SIM_LEAVES];
+	int stop;
+	int full;
+	uint32_t owner_at_local[SIM_LEAVES];
+	pthread_t worker[SIM_WORKERS];
+	pthread_t generate_thr;
+	pthread_t balancer_thr;
+	pthread_t flush_thr;
+	int workers_on;
+	int generate_on;
+	int balancer_on;
+	int flush_started;
+	int flush_exited;
+	pthread_mutex_t mu;
+	pthread_cond_t gen_cv;
+	pthread_cond_t cross_cv;
+	pthread_mutex_t flush_mu;
+	pthread_cond_t flush_cv;
+	pthread_mutex_t bal_mu;
+	pthread_cond_t bal_cv;
+	int gen_state[SIM_LEAVES];
+	unsigned char *gen_buf[SIM_LEAVES];
+	size_t gen_n[SIM_LEAVES];
+	uint32_t gen_calls;
+	struct cross_slot cross[SIM_CROSS_CAP];
+	int release_on[SIM_LEAVES];
+	uint32_t release_to[SIM_LEAVES];
+	uint32_t incoming[SIM_WORKERS];
+	uint8_t released_window[SIM_LEAVES];
+	uint64_t sum_local[SIM_WORKERS];
+	uint64_t sum_wait[SIM_WORKERS];
+	uint32_t sum_commands[SIM_LEAVES];
+	uint32_t sum_actors[SIM_LEAVES];
+	uint32_t sum_arrivals[SIM_LEAVES];
+	uint32_t sum_edge[SIM_LEAVES][4];
+	unsigned char *flush_buf[SIM_LEAVES];
+	size_t flush_n[SIM_LEAVES];
+	int flush_pending[SIM_LEAVES];
+	struct sim_attach_trace attach_log[SIM_ATTACH_CAP];
+	uint32_t attach_n;
+	uint32_t cursor[SIM_WORKERS];
+};
+
+static __thread uint32_t tls_worker = 0xffffffffu;
+
+static void say(struct sim_runtime *rt, const char *line)
+{
+	if (rt != NULL && rt->note != NULL)
+		rt->note(line);
+	else
+		fprintf(stderr, "simulation: %s\n", line);
+}
+
+static uint64_t mono_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint32_t step_leaf(uint32_t leaf, int dir)
+{
+	uint32_t lx = sim_leaf_lx(leaf);
+	uint32_t ly = sim_leaf_ly(leaf);
+
+	if (dir == DIR_N)
+		ly = (ly + 1u) % SIM_WIDE;
+	else if (dir == DIR_E)
+		lx = (lx + 1u) % SIM_WIDE;
+	else if (dir == DIR_S)
+		ly = (ly + 3u) % SIM_WIDE;
+	else
+		lx = (lx + 3u) % SIM_WIDE;
+	return sim_leaf_at(lx, ly);
+}
+
+static uint32_t leaf_weight(const struct sim_leaf_sample *s)
+{
+	return s->commands + s->actors + s->arrivals;
+}
+
+static uint64_t worker_busy(const struct sim_worker_sample *w)
+{
+	return w->local_ns + w->wait_ns;
+}
+
+static int set_connected(const uint8_t *in_set)
+{
+	uint8_t seen[SIM_LEAVES];
+	uint32_t q[SIM_LEAVES];
+	uint32_t qh = 0;
+	uint32_t qt = 0;
+	uint32_t start = SIM_LEAVES;
+	uint32_t n = 0;
+	uint32_t got = 0;
+	uint32_t i;
+
+	memset(seen, 0, sizeof seen);
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (!in_set[i])
+			continue;
+		n++;
+		if (start == SIM_LEAVES)
+			start = i;
+	}
+	if (n == 0)
+		return 1;
+	q[qt++] = start;
+	seen[start] = 1;
+	got = 1;
+	while (qh < qt) {
+		uint32_t u = q[qh++];
+		int d;
+
+		for (d = 0; d < 4; d++) {
+			uint32_t v = step_leaf(u, d);
+
+			if (!in_set[v] || seen[v])
+				continue;
+			seen[v] = 1;
+			got++;
+			q[qt++] = v;
+		}
+	}
+	return got == n;
+}
+
+/* Each original component of the donor stays connected after the move.
+ * An empty remainder is allowed only when the caller says so.
+ */
+static int remainder_ok(const uint32_t *owner, uint32_t donor, const uint8_t *moving,
+			int allow_empty)
+{
+	uint8_t orig[SIM_LEAVES];
+	uint8_t vis[SIM_LEAVES];
+	uint32_t i;
+	int any = 0;
+
+	memset(orig, 0, sizeof orig);
+	memset(vis, 0, sizeof vis);
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (owner[i] != donor)
+			continue;
+		orig[i] = 1;
+		if (!moving[i])
+			any = 1;
+	}
+	if (!any)
+		return allow_empty;
+	for (i = 0; i < SIM_LEAVES; i++) {
+		uint8_t comp[SIM_LEAVES];
+		uint8_t rest[SIM_LEAVES];
+		uint32_t q[SIM_LEAVES];
+		uint32_t qh = 0;
+		uint32_t qt = 0;
+		uint32_t j;
+		int rest_n = 0;
+
+		if (!orig[i] || vis[i])
+			continue;
+		memset(comp, 0, sizeof comp);
+		q[qt++] = i;
+		vis[i] = 1;
+		comp[i] = 1;
+		while (qh < qt) {
+			uint32_t u = q[qh++];
+			int d;
+
+			for (d = 0; d < 4; d++) {
+				uint32_t v = step_leaf(u, d);
+
+				if (!orig[v] || vis[v])
+					continue;
+				vis[v] = 1;
+				comp[v] = 1;
+				q[qt++] = v;
+			}
+		}
+		memset(rest, 0, sizeof rest);
+		for (j = 0; j < SIM_LEAVES; j++) {
+			if (comp[j] && !moving[j]) {
+				rest[j] = 1;
+				rest_n++;
+			}
+		}
+		if (rest_n == 0)
+			continue;
+		if (!set_connected(rest))
+			return 0;
+	}
+	return 1;
+}
+
+static int touches(const uint32_t *owner, uint32_t leaf, uint32_t recv)
+{
+	int d;
+
+	for (d = 0; d < 4; d++) {
+		if (owner[step_leaf(leaf, d)] == recv)
+			return 1;
+	}
+	return 0;
+}
+
+static void branch_members(uint32_t branch, uint32_t out[4])
+{
+	uint32_t bx = branch % 2u;
+	uint32_t by = branch / 2u;
+	uint32_t ly;
+	uint32_t lx;
+	uint32_t n = 0;
+
+	for (ly = by * 2u; ly < by * 2u + 2u; ly++) {
+		for (lx = bx * 2u; lx < bx * 2u + 2u; lx++)
+			out[n++] = ly * SIM_WIDE + lx;
+	}
+}
+
+static uint32_t mask_weight(const struct sim_decide_in *in, const uint8_t *mask)
+{
+	uint32_t i;
+	uint32_t w = 0;
+
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (mask[i])
+			w += leaf_weight(&in->leaf[i]);
+	}
+	return w;
+}
+
+static uint32_t worker_weight(const struct sim_decide_in *in, const uint32_t *owner, uint32_t w)
+{
+	uint32_t i;
+	uint32_t sum = 0;
+
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (owner[i] == w)
+			sum += leaf_weight(&in->leaf[i]);
+	}
+	return sum;
+}
+
+static int frozen_leaf(const struct sim_decide_in *in, const uint8_t *moved, uint32_t leaf)
+{
+	return in->released[leaf] || in->release_waiting[leaf] || moved[leaf];
+}
+
+static int any_edge_count(const struct sim_decide_in *in)
+{
+	uint32_t i;
+	int d;
+
+	for (i = 0; i < SIM_LEAVES; i++) {
+		for (d = 0; d < 4; d++) {
+			if (in->leaf[i].edge[d] != 0)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static uint32_t edge_score(const struct sim_decide_in *in, uint32_t leaf, int dir, int use_edge)
+{
+	uint32_t nb = step_leaf(leaf, dir);
+
+	if (use_edge)
+		return in->leaf[leaf].edge[dir] + in->leaf[nb].edge[(dir + 2) & 3];
+	return in->leaf[leaf].arrivals + in->leaf[nb].arrivals;
+}
+
+static void apply_mask(uint32_t *owner, const uint8_t *mask, uint32_t to)
+{
+	uint32_t i;
+
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (mask[i])
+			owner[i] = to;
+	}
+}
+
+static int push_moves(struct sim_decide_out *out, const uint8_t *mask, uint32_t from, uint32_t to)
+{
+	uint32_t i;
+
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (!mask[i])
+			continue;
+		if (out->n >= SIM_LEAVES)
+			return -1;
+		out->move[out->n].leaf = i;
+		out->move[out->n].from_owner = from;
+		out->move[out->n].to_owner = to;
+		out->n++;
+	}
+	return 0;
+}
+
+static int accept_move(const struct sim_decide_in *in, struct sim_decide_out *out, uint32_t *owner,
+		       uint8_t *moved, uint8_t *used_from, uint8_t *used_to, const uint8_t *mask,
+		       uint32_t from, uint32_t to)
+{
+	uint32_t i;
+	int any = 0;
+
+	if (from >= SIM_WORKERS || to >= SIM_WORKERS || from == to)
+		return 0;
+	if (used_from[from] || used_to[to] || in->adopt_full[to])
+		return 0;
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (mask[i])
+			any = 1;
+	}
+	if (!any)
+		return 0;
+	if (!set_connected(mask))
+		return 0;
+	if (push_moves(out, mask, from, to) != 0)
+		return 0;
+	apply_mask(owner, mask, to);
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (mask[i])
+			moved[i] = 1;
+	}
+	used_from[from] = 1;
+	used_to[to] = 1;
+	return 1;
+}
+
+static void merge_side(const struct sim_decide_in *in, const uint32_t *owner, const uint8_t *moved,
+		       uint32_t donor_leaf, uint32_t donor, uint32_t recv, uint8_t *mask)
+{
+	uint32_t members[4];
+	uint32_t i;
+	int whole = 1;
+
+	memset(mask, 0, SIM_LEAVES);
+	branch_members(sim_branch_of(donor_leaf), members);
+	for (i = 0; i < 4u; i++) {
+		uint32_t leaf = members[i];
+
+		if (owner[leaf] != donor || frozen_leaf(in, moved, leaf))
+			whole = 0;
+	}
+	if (whole) {
+		for (i = 0; i < 4u; i++)
+			mask[members[i]] = 1;
+		if (remainder_ok(owner, donor, mask, 1))
+			return;
+		memset(mask, 0, SIM_LEAVES);
+	}
+	{
+		uint8_t border[SIM_LEAVES];
+		uint32_t q[SIM_LEAVES];
+		uint32_t qh = 0;
+		uint32_t qt = 0;
+
+		memset(border, 0, sizeof border);
+		if (owner[donor_leaf] == donor && !frozen_leaf(in, moved, donor_leaf) &&
+		    touches(owner, donor_leaf, recv)) {
+			q[qt++] = donor_leaf;
+			border[donor_leaf] = 1;
+		}
+		while (qh < qt) {
+			uint32_t u = q[qh++];
+			int d;
+
+			for (d = 0; d < 4; d++) {
+				uint32_t v = step_leaf(u, d);
+
+				if (border[v] || owner[v] != donor || frozen_leaf(in, moved, v))
+					continue;
+				if (!touches(owner, v, recv))
+					continue;
+				border[v] = 1;
+				q[qt++] = v;
+			}
+		}
+		if (remainder_ok(owner, donor, border, 1)) {
+			memcpy(mask, border, SIM_LEAVES);
+			return;
+		}
+		memset(mask, 0, SIM_LEAVES);
+		if (!frozen_leaf(in, moved, donor_leaf) && owner[donor_leaf] == donor) {
+			mask[donor_leaf] = 1;
+			if (!remainder_ok(owner, donor, mask, 1))
+				mask[donor_leaf] = 0;
+		}
+	}
+}
+
+static void best_split(const struct sim_decide_in *in, const uint32_t *owner, const uint8_t *moved,
+		       uint32_t donor, uint32_t recv, uint32_t target, uint8_t *best)
+{
+	uint8_t border[SIM_LEAVES];
+	uint32_t ids[SIM_LEAVES];
+	uint32_t n = 0;
+	uint32_t i;
+	uint32_t best_w = 0;
+	int best_whole = 0;
+	uint32_t b;
+
+	memset(best, 0, SIM_LEAVES);
+	memset(border, 0, sizeof border);
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (owner[i] != donor || frozen_leaf(in, moved, i))
+			continue;
+		if (!touches(owner, i, recv))
+			continue;
+		border[i] = 1;
+		ids[n++] = i;
+	}
+	for (b = 0; b < 4u; b++) {
+		uint32_t members[4];
+		uint8_t mask[SIM_LEAVES];
+		uint32_t w;
+		int ok = 1;
+		int adjacent = 0;
+
+		branch_members(b, members);
+		memset(mask, 0, sizeof mask);
+		for (i = 0; i < 4u; i++) {
+			uint32_t leaf = members[i];
+
+			if (owner[leaf] != donor || frozen_leaf(in, moved, leaf))
+				ok = 0;
+			if (touches(owner, leaf, recv))
+				adjacent = 1;
+			mask[leaf] = 1;
+		}
+		if (!ok || !adjacent)
+			continue;
+		w = mask_weight(in, mask);
+		if (w == 0 || w > target)
+			continue;
+		if (!remainder_ok(owner, donor, mask, 0))
+			continue;
+		if (w > best_w || (w == best_w && !best_whole)) {
+			best_w = w;
+			best_whole = 1;
+			memcpy(best, mask, SIM_LEAVES);
+		}
+	}
+	if (n > 0 && n <= 16u) {
+		uint32_t lim = 1u << n;
+		uint32_t bits;
+
+		for (bits = 1; bits < lim; bits++) {
+			uint8_t mask[SIM_LEAVES];
+			uint32_t w;
+
+			memset(mask, 0, sizeof mask);
+			for (i = 0; i < n; i++) {
+				if (bits & (1u << i))
+					mask[ids[i]] = 1;
+			}
+			w = mask_weight(in, mask);
+			if (w == 0 || w > target || w < best_w)
+				continue;
+			if (w == best_w && best_whole)
+				continue;
+			if (!set_connected(mask))
+				continue;
+			if (!remainder_ok(owner, donor, mask, 0))
+				continue;
+			best_w = w;
+			best_whole = 0;
+			memcpy(best, mask, SIM_LEAVES);
+		}
+	}
+}
+
+static int shares_lighter(const struct sim_decide_in *in, const uint32_t *owner, uint32_t w)
+{
+	uint32_t i;
+	uint64_t mine = worker_busy(&in->worker[w]);
+
+	for (i = 0; i < SIM_LEAVES; i++) {
+		int d;
+
+		if (owner[i] != w)
+			continue;
+		for (d = 0; d < 4; d++) {
+			uint32_t ow = owner[step_leaf(i, d)];
+
+			if (ow >= SIM_WORKERS || ow == w)
+				continue;
+			if (worker_busy(&in->worker[ow]) < mine)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+int sim_decide(const struct sim_decide_in *in, struct sim_decide_out *out)
+{
+	uint32_t owner[SIM_LEAVES];
+	uint8_t moved[SIM_LEAVES];
+	uint8_t used_from[SIM_WORKERS];
+	uint8_t used_to[SIM_WORKERS];
+	struct edge {
+		uint32_t leaf;
+		int dir;
+		uint32_t score;
+	} edges[SIM_LEAVES * 2];
+	uint32_t ne = 0;
+	uint32_t i;
+	int use_edge;
+	int any_local = 0;
+
+	if (in == NULL || out == NULL)
+		return -1;
+	memset(out, 0, sizeof *out);
+	if (in->paused) {
+		out->skipped = 1;
+		return 0;
+	}
+	for (i = 0; i < SIM_WORKERS; i++) {
+		if (in->worker[i].local_ns >= SIM_MS)
+			any_local = 1;
+	}
+	if (!any_local) {
+		out->skipped = 1;
+		return 0;
+	}
+	memset(moved, 0, sizeof moved);
+	memset(used_from, 0, sizeof used_from);
+	memset(used_to, 0, sizeof used_to);
+	for (i = 0; i < SIM_LEAVES; i++)
+		owner[i] = in->leaf[i].owner;
+	use_edge = any_edge_count(in);
+	for (i = 0; i < SIM_LEAVES; i++) {
+		int d;
+
+		for (d = DIR_N; d <= DIR_E; d++) {
+			uint32_t nb = step_leaf(i, d);
+
+			if (owner[i] >= SIM_WORKERS || owner[nb] >= SIM_WORKERS)
+				continue;
+			if (owner[i] == owner[nb])
+				continue;
+			if (ne >= (uint32_t)(sizeof edges / sizeof edges[0]))
+				continue;
+			edges[ne].leaf = i;
+			edges[ne].dir = d;
+			edges[ne].score = edge_score(in, i, d, use_edge);
+			ne++;
+		}
+	}
+	for (i = 1; i < ne; i++) {
+		struct edge key = edges[i];
+		uint32_t j = i;
+
+		while (j > 0 && (edges[j - 1u].score < key.score ||
+				 (edges[j - 1u].score == key.score &&
+				  (edges[j - 1u].leaf > key.leaf ||
+				   (edges[j - 1u].leaf == key.leaf && edges[j - 1u].dir > key.dir))))) {
+			edges[j] = edges[j - 1u];
+			j--;
+		}
+		edges[j] = key;
+	}
+	for (i = 0; i < ne; i++) {
+		uint32_t a = edges[i].leaf;
+		uint32_t b = step_leaf(a, edges[i].dir);
+		uint32_t oa = owner[a];
+		uint32_t ob = owner[b];
+		uint32_t donor;
+		uint32_t recv;
+		uint32_t donor_leaf;
+		uint8_t mask[SIM_LEAVES];
+		uint64_t ba;
+		uint64_t bb;
+
+		if (oa >= SIM_WORKERS || ob >= SIM_WORKERS || oa == ob)
+			continue;
+		ba = worker_busy(&in->worker[oa]);
+		bb = worker_busy(&in->worker[ob]);
+		if (!(in->worker[oa].wait_ns > in->worker[oa].local_ns ||
+		      in->worker[ob].wait_ns > in->worker[ob].local_ns))
+			continue;
+		if (ba == bb)
+			continue;
+		if (ba < bb) {
+			donor = oa;
+			recv = ob;
+			donor_leaf = a;
+		} else {
+			donor = ob;
+			recv = oa;
+			donor_leaf = b;
+		}
+		merge_side(in, owner, moved, donor_leaf, donor, recv, mask);
+		accept_move(in, out, owner, moved, used_from, used_to, mask, donor, recv);
+	}
+	{
+		uint32_t order[SIM_WORKERS];
+		uint32_t nord = 0;
+		uint32_t s;
+
+		for (s = 0; s < SIM_WORKERS; s++)
+			order[nord++] = s;
+		for (s = 1; s < nord; s++) {
+			uint32_t key = order[s];
+			uint32_t j = s;
+
+			while (j > 0 && worker_busy(&in->worker[order[j - 1u]]) <
+						worker_busy(&in->worker[key])) {
+				order[j] = order[j - 1u];
+				j--;
+			}
+			order[j] = key;
+		}
+		for (s = 0; s < nord; s++) {
+			uint32_t donor = order[s];
+			uint32_t recv = SIM_WORKERS;
+			uint64_t light = UINT64_MAX;
+			uint32_t leaf;
+			uint32_t target;
+			uint32_t wd;
+			uint32_t wr;
+			uint8_t mask[SIM_LEAVES];
+
+			if (used_from[donor])
+				continue;
+			for (leaf = 0; leaf < SIM_LEAVES; leaf++) {
+				int d;
+
+				if (owner[leaf] != donor)
+					continue;
+				for (d = 0; d < 4; d++) {
+					uint32_t ow = owner[step_leaf(leaf, d)];
+					uint64_t bsy;
+
+					if (ow >= SIM_WORKERS || ow == donor || used_to[ow])
+						continue;
+					bsy = worker_busy(&in->worker[ow]);
+					if (recv == SIM_WORKERS || bsy < light ||
+					    (bsy == light && ow < recv)) {
+						light = bsy;
+						recv = ow;
+					}
+				}
+			}
+			if (recv >= SIM_WORKERS)
+				continue;
+			if (worker_busy(&in->worker[donor]) <= 2ull * worker_busy(&in->worker[recv]))
+				continue;
+			wd = worker_weight(in, owner, donor);
+			wr = worker_weight(in, owner, recv);
+			if (wd <= wr)
+				continue;
+			target = (wd - wr) / 2u;
+			if (target == 0)
+				continue;
+			best_split(in, owner, moved, donor, recv, target, mask);
+			accept_move(in, out, owner, moved, used_from, used_to, mask, donor, recv);
+		}
+	}
+	{
+		uint32_t empty = SIM_WORKERS;
+		uint32_t w;
+		uint32_t best_b = 4u;
+		uint32_t best_owner = SIM_WORKERS;
+		uint32_t best_actors = 0;
+		uint32_t best_w = 0;
+
+		for (w = 0; w < SIM_WORKERS; w++) {
+			uint32_t leaf;
+			int owns = 0;
+
+			if (used_to[w] || in->adopt_full[w])
+				continue;
+			for (leaf = 0; leaf < SIM_LEAVES; leaf++) {
+				if (owner[leaf] == w)
+					owns = 1;
+			}
+			if (!owns) {
+				empty = w;
+				break;
+			}
+		}
+		if (empty < SIM_WORKERS) {
+			for (w = 0; w < SIM_WORKERS; w++) {
+				uint32_t b;
+
+				if (used_from[w])
+					continue;
+				if (worker_busy(&in->worker[w]) < SIM_MS)
+					continue;
+				if (shares_lighter(in, owner, w))
+					continue;
+				for (b = 0; b < 4u; b++) {
+					uint32_t members[4];
+					uint32_t actors = 0;
+					uint32_t weight = 0;
+					int ok = 1;
+					uint32_t k;
+
+					branch_members(b, members);
+					for (k = 0; k < 4u; k++) {
+						uint32_t leaf = members[k];
+
+						if (owner[leaf] != w || frozen_leaf(in, moved, leaf))
+							ok = 0;
+						actors += in->leaf[leaf].actors;
+						weight += leaf_weight(&in->leaf[leaf]);
+					}
+					if (!ok || actors < 2u)
+						continue;
+					if (actors > best_actors ||
+					    (actors == best_actors && weight > best_w) ||
+					    (actors == best_actors && weight == best_w && b < best_b)) {
+						best_actors = actors;
+						best_w = weight;
+						best_b = b;
+						best_owner = w;
+					}
+				}
+			}
+			if (best_owner < SIM_WORKERS && best_b < 4u) {
+				uint32_t members[4];
+				uint8_t mask[SIM_LEAVES];
+				uint32_t k;
+
+				branch_members(best_b, members);
+				memset(mask, 0, sizeof mask);
+				for (k = 0; k < 4u; k++)
+					mask[members[k]] = 1;
+				if (remainder_ok(owner, best_owner, mask, 1))
+					accept_move(in, out, owner, moved, used_from, used_to, mask,
+						    best_owner, empty);
+			}
+		}
+	}
+	return 0;
+}
+
+static int map6_locate(void *state, uint64_t actor, int32_t *x, int32_t *y, uint64_t *object_id)
+{
+	struct proto_map6_chunk *chunk = state;
+	struct proto_map_object *objs;
+	uint32_t n;
+	uint32_t i;
+
+	if (chunk == NULL || chunk->magic != PROTO_MAP6_MAGIC || actor == 0)
+		return -1;
+	if (chunk->cell_count == 0 || chunk->cell_count > PROTO_MAP6_CELL_CAP)
+		return -1;
+	n = chunk->object_count;
+	if (n > PROTO_MAP6_OBJECT_CAP)
+		return -1;
+	objs = (struct proto_map_object *)((unsigned char *)chunk + sizeof *chunk +
+					   (size_t)chunk->cell_count * sizeof(struct proto_map6_cell));
+	for (i = 0; i < n; i++) {
+		if (objs[i].actor_id != actor)
+			continue;
+		if ((objs[i].flags & PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		*x = objs[i].x;
+		*y = objs[i].y;
+		*object_id = objs[i].object_id;
+		return 0;
+	}
+	return -1;
+}
+
+static uint32_t map6_actors(void *state)
+{
+	struct proto_map6_chunk *chunk = state;
+	struct proto_map_object *objs;
+	uint32_t n;
+	uint32_t i;
+	uint32_t count = 0;
+
+	if (chunk == NULL || chunk->magic != PROTO_MAP6_MAGIC)
+		return 0;
+	if (chunk->cell_count == 0 || chunk->cell_count > PROTO_MAP6_CELL_CAP)
+		return 0;
+	n = chunk->object_count;
+	if (n > PROTO_MAP6_OBJECT_CAP)
+		n = PROTO_MAP6_OBJECT_CAP;
+	objs = (struct proto_map_object *)((unsigned char *)chunk + sizeof *chunk +
+					   (size_t)chunk->cell_count * sizeof(struct proto_map6_cell));
+	for (i = 0; i < n; i++) {
+		if (objs[i].actor_id == 0)
+			continue;
+		if ((objs[i].flags & PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		count++;
+	}
+	return count;
+}
+
+static int locate_actor(struct sim_runtime *rt, void *world, uint64_t actor, int32_t *x, int32_t *y,
+			uint64_t *object_id)
+{
+	if (actor == 0 || world == NULL)
+		return -1;
+	if (rt->fns.locate != NULL)
+		return rt->fns.locate(world, actor, x, y, object_id);
+	return map6_locate(world, actor, x, y, object_id);
+}
+
+static uint32_t count_actors(struct sim_runtime *rt, void *world)
+{
+	if (world == NULL)
+		return 0;
+	if (rt->fns.actors != NULL)
+		return rt->fns.actors(world);
+	if (rt->fns.locate != NULL)
+		return 0;
+	return map6_actors(world);
+}
+
+static int write_full(int fd, const void *buf, size_t n)
+{
+	const unsigned char *p = buf;
+
+	while (n > 0) {
+		ssize_t wrote = write(fd, p, n);
+
+		if (wrote < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (wrote == 0) {
+			errno = EIO;
+			return -1;
+		}
+		p += (size_t)wrote;
+		n -= (size_t)wrote;
+	}
+	return 0;
+}
+
+static int fsync_parent(const char *path)
+{
+	char dir[PATH_MAX];
+	const char *slash;
+	int fd;
+
+	slash = strrchr(path, '/');
+	if (slash == NULL)
+		fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	else if (slash == path)
+		fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	else {
+		size_t n = (size_t)(slash - path);
+
+		if (n >= sizeof dir)
+			return -1;
+		memcpy(dir, path, n);
+		dir[n] = '\0';
+		fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	}
+	if (fd < 0)
+		return -1;
+	if (fsync(fd) != 0) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+static int ensure_leaf_dir(const char *store)
+{
+	char path[PATH_MAX];
+	int n;
+
+	n = snprintf(path, sizeof path, "%s/leaf", store);
+	if (n < 0 || (size_t)n >= sizeof path)
+		return -1;
+	if (mkdir(path, 0755) != 0 && errno != EEXIST)
+		return -1;
+	return 0;
+}
+
+static int write_store(const char *path, const unsigned char *bytes, size_t n)
+{
+	char tmp[PATH_MAX];
+	int fd;
+	int nw;
+
+	nw = snprintf(tmp, sizeof tmp, "%s.tmp", path);
+	if (nw < 0 || (size_t)nw >= sizeof tmp)
+		return -1;
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return -1;
+	if (write_full(fd, bytes, n) != 0 || fsync(fd) != 0) {
+		close(fd);
+		unlink(tmp);
+		return -1;
+	}
+	if (close(fd) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	if (rename(tmp, path) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	if (fsync_parent(path) != 0)
+		return -1;
+	return 0;
+}
+
+static void queue_flush(struct sim_runtime *rt, uint32_t index, unsigned char *bytes, size_t n)
+{
+	if (bytes == NULL)
+		return;
+	if (!rt->flush_on) {
+		free(bytes);
+		return;
+	}
+	pthread_mutex_lock(&rt->flush_mu);
+	if (rt->stop) {
+		pthread_mutex_unlock(&rt->flush_mu);
+		free(bytes);
+		if (rt->fns.save_result != NULL)
+			rt->fns.save_result(0);
+		return;
+	}
+	free(rt->flush_buf[index]);
+	rt->flush_buf[index] = bytes;
+	rt->flush_n[index] = n;
+	rt->flush_pending[index] = 1;
+	pthread_cond_signal(&rt->flush_cv);
+	pthread_mutex_unlock(&rt->flush_mu);
+}
+
+static void note_pause(struct sim_runtime *rt, void *world)
+{
+	struct proto_map6_chunk *chunk = world;
+	uint32_t bit = 0;
+
+	if (rt->region == NULL || chunk == NULL || chunk->magic != PROTO_MAP6_MAGIC)
+		return;
+	if ((chunk->flags & PROTO_MAP_PAUSED) != 0)
+		bit = 1u;
+	__atomic_store_n(&rt->region->paused, bit, __ATOMIC_RELEASE);
+}
+
+static void publish_world(struct sim_runtime *rt, uint32_t index)
+{
+	struct leaf_rt *leaf = &rt->leaf[index];
+	struct proto_scaffold_leaf *dir = &rt->dir[index];
+	uint32_t seq;
+	uint32_t slot;
+	void *dst;
+
+	if (rt->stub || leaf->world == NULL || leaf->image_bytes == 0)
+		return;
+	if (leaf->image_bytes > rt->stride)
+		return;
+	seq = __atomic_load_n(&dir->sequence, __ATOMIC_RELAXED);
+	slot = (dir->front + 1u) % PROTO_SCAFFOLD_COPIES;
+	__atomic_store_n(&dir->sequence, seq + 1u, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	dst = proto_scaffold_image(rt->base, index, slot);
+	memcpy(dst, leaf->world, (size_t)leaf->image_bytes);
+	dir->front = slot;
+	dir->present = 1;
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	__atomic_store_n(&dir->sequence, seq + 2u, __ATOMIC_RELEASE);
+}
+
+static void maybe_flush(struct sim_runtime *rt, uint32_t index)
+{
+	unsigned char *bytes = NULL;
+	size_t n = 0;
+	void *world = rt->leaf[index].world;
+
+	if (!rt->flush_on || world == NULL || rt->fns.save == NULL)
+		return;
+	if (rt->fns.save(world, &bytes, &n) != 0) {
+		say(rt, "store copy failed");
+		if (rt->fns.save_result != NULL)
+			rt->fns.save_result(0);
+		return;
+	}
+	if (bytes == NULL)
+		return;
+	queue_flush(rt, index, bytes, n);
+}
+
+static void close_leaf(struct sim_runtime *rt, uint32_t index)
+{
+	struct proto_action end;
+	void *world = rt->leaf[index].world;
+
+	if (world == NULL || rt->fns.apply == NULL)
+		return;
+	if (rt->full && rt->fns.use != NULL && rt->fns.request_full != NULL) {
+		rt->fns.use(world);
+		rt->fns.request_full();
+	}
+	memset(&end, 0, sizeof end);
+	rt->fns.apply(world, &end);
+	note_pause(rt, world);
+	publish_world(rt, index);
+	maybe_flush(rt, index);
+}
+
+static void admin_leaf(struct sim_runtime *rt, uint32_t index, uint32_t current, uint32_t max_occ)
+{
+	char region[32];
+
+	if (rt->admin == NULL)
+		return;
+	snprintf(region, sizeof region, "leaf-%u", index);
+	rt->admin(region, current, max_occ, rt->admin_ud);
+}
+
+static void copy_border(const struct sim_runtime *rt, uint32_t leaf, int which, uint8_t *out)
+{
+	uint32_t lx = sim_leaf_lx(leaf);
+	uint32_t ly = sim_leaf_ly(leaf);
+	uint32_t nb;
+	const uint8_t *p;
+	uint32_t i;
+
+	if (which == DIR_N)
+		nb = sim_leaf_at(lx, (ly + 1u) % SIM_WIDE);
+	else if (which == DIR_S)
+		nb = sim_leaf_at(lx, (ly + 3u) % SIM_WIDE);
+	else if (which == DIR_E)
+		nb = sim_leaf_at((lx + 1u) % SIM_WIDE, ly);
+	else
+		nb = sim_leaf_at((lx + 3u) % SIM_WIDE, ly);
+	p = rt->dir[nb].preview;
+	if (which == DIR_N)
+		memcpy(out, p + 0, 10);
+	else if (which == DIR_S)
+		memcpy(out, p + 90, 10);
+	else if (which == DIR_E) {
+		for (i = 0; i < 10u; i++)
+			out[i] = p[i * 10u];
+	} else {
+		for (i = 0; i < 10u; i++)
+			out[i] = p[i * 10u + 9u];
+	}
+}
+
+static uint32_t leaf_owner(const struct sim_runtime *rt, uint32_t index)
+{
+	return __atomic_load_n(&rt->dir[index].owner, __ATOMIC_ACQUIRE);
+}
+
+static void wake_worker(struct sim_runtime *rt, uint32_t worker)
+{
+	if (worker >= SIM_WORKERS || rt->slab == NULL)
+		return;
+	pthread_mutex_lock(&rt->slab->wake[worker].mu);
+	pthread_cond_signal(&rt->slab->wake[worker].cv);
+	pthread_mutex_unlock(&rt->slab->wake[worker].mu);
+}
+
+static void post_generate(struct sim_runtime *rt, uint32_t index)
+{
+	if (rt->stub || rt->fns.generate == NULL || index >= SIM_LEAVES)
+		return;
+	if (rt->leaf[index].present || rt->leaf[index].on_disk)
+		return;
+	pthread_mutex_lock(&rt->mu);
+	if (rt->leaf[index].present || rt->leaf[index].on_disk || rt->gen_state[index] != GEN_IDLE) {
+		pthread_mutex_unlock(&rt->mu);
+		return;
+	}
+	rt->gen_state[index] = GEN_QUEUED;
+	pthread_cond_signal(&rt->gen_cv);
+	pthread_mutex_unlock(&rt->mu);
+	wake_worker(rt, leaf_owner(rt, index));
+}
+
+static void post_neighbors(struct sim_runtime *rt, uint32_t index)
+{
+	int d;
+
+	for (d = 0; d < 4; d++)
+		post_generate(rt, step_leaf(index, d));
+}
+
+static int install_ready(struct sim_runtime *rt, uint32_t index)
+{
+	unsigned char *buf = NULL;
+	size_t n = 0;
+	void *state = NULL;
+	uint64_t nbytes = 0;
+	int ready = 0;
+
+	pthread_mutex_lock(&rt->mu);
+	if (rt->gen_state[index] == GEN_READY) {
+		buf = rt->gen_buf[index];
+		n = rt->gen_n[index];
+		rt->gen_buf[index] = NULL;
+		rt->gen_n[index] = 0;
+		rt->gen_state[index] = GEN_IDLE;
+		ready = 1;
+	}
+	pthread_mutex_unlock(&rt->mu);
+	if (!ready)
+		return 0;
+	if (buf == NULL || rt->fns.load_mem == NULL ||
+	    rt->fns.load_mem(buf, n, &state, &nbytes) != 0) {
+		free(buf);
+		say(rt, "generate install failed");
+		return -1;
+	}
+	rt->leaf[index].world = state;
+	rt->leaf[index].image_bytes = nbytes;
+	rt->leaf[index].present = 1;
+	publish_world(rt, index);
+	__atomic_store_n(&rt->dir[index].present, 1u, __ATOMIC_RELEASE);
+	if (rt->flush_on)
+		queue_flush(rt, index, buf, n);
+	else
+		free(buf);
+	admin_leaf(rt, index, 0, 1);
+	return 1;
+}
+
+static int wait_present(struct sim_runtime *rt, uint32_t index, uint64_t *waited)
+{
+	uint64_t t0 = mono_ns();
+	int spins = 0;
+
+	for (;;) {
+		if (__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE))
+			return -1;
+		if (rt->leaf[index].present || __atomic_load_n(&rt->dir[index].present, __ATOMIC_ACQUIRE))
+			break;
+		if (install_ready(rt, index) > 0)
+			break;
+		pthread_mutex_lock(&rt->mu);
+		if (!rt->leaf[index].present && rt->gen_state[index] == GEN_IDLE && spins < 3) {
+			rt->gen_state[index] = GEN_QUEUED;
+			pthread_cond_signal(&rt->gen_cv);
+			spins++;
+		}
+		if (!rt->leaf[index].present && rt->gen_state[index] != GEN_READY &&
+		    !__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE)) {
+			struct timespec ts;
+
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_nsec += 200000000L;
+			if (ts.tv_nsec >= 1000000000L) {
+				ts.tv_sec++;
+				ts.tv_nsec -= 1000000000L;
+			}
+			pthread_cond_timedwait(&rt->gen_cv, &rt->mu, &ts);
+		}
+		pthread_mutex_unlock(&rt->mu);
+		if (spins >= 3 && !rt->leaf[index].present && rt->gen_state[index] == GEN_IDLE)
+			return -1;
+	}
+	if (waited != NULL)
+		*waited += mono_ns() - t0;
+	return rt->leaf[index].present ? 0 : -1;
+}
+
+static int push_slot(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot)
+{
+	struct proto_leaf_queue *lq;
+	struct proto_action_queue *q;
+	uint32_t used;
+
+	if (rt->slab == NULL || leaf >= SIM_LEAVES || slot == NULL)
+		return -1;
+	lq = &rt->slab->leaf[leaf];
+	q = &lq->queue;
+	if (pthread_mutex_lock(&lq->mu) != 0)
+		return -1;
+	used = q->write_index - q->read_index;
+	if (used >= PROTO_QUEUE_CAP) {
+		pthread_mutex_unlock(&lq->mu);
+		return -1;
+	}
+	q->slot[q->write_index % PROTO_QUEUE_CAP] = *slot;
+	q->write_index++;
+	if (used + 1u > q->max_occupancy)
+		q->max_occupancy = used + 1u;
+	pthread_mutex_unlock(&lq->mu);
+	wake_worker(rt, leaf_owner(rt, leaf));
+	return 0;
+}
+
+static int find_session(struct sim_runtime *rt, uint64_t actor)
+{
+	uint32_t i;
+
+	if (rt->region == NULL || actor == 0)
+		return -1;
+	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
+		struct proto_control_session *session = &rt->region->session[i];
+		int match = 0;
+
+		if (pthread_mutex_lock(&session->mu) != 0)
+			continue;
+		if (session->enter.actor_id != 0 && session->enter.actor_id == actor)
+			match = 1;
+		if (session->queue.session_id != 0 && session->queue.session_id == actor)
+			match = 1;
+		pthread_mutex_unlock(&session->mu);
+		if (match)
+			return (int)i;
+	}
+	return -1;
+}
+
+static int needs_body(uint16_t action)
+{
+	if (action == (uint16_t)PROTO_ACTION_ENTER || action == (uint16_t)PROTO_ACTION_CLAIM ||
+	    action == (uint16_t)PROTO_ACTION_TRACE_MODE ||
+	    action == (uint16_t)PROTO_ACTION_TRACE_TARGET)
+		return 0;
+	return 1;
+}
+
+static int step_out(uint16_t action, int32_t x, int32_t y, uint32_t leaf, int32_t *nx, int32_t *ny,
+		    uint32_t *dst)
+{
+	uint32_t lx = sim_leaf_lx(leaf);
+	uint32_t ly = sim_leaf_ly(leaf);
+
+	*nx = x;
+	*ny = y;
+	*dst = leaf;
+	if (action == (uint16_t)PROTO_ACTION_A && x == 0) {
+		*nx = SIM_SIDE - 1;
+		*dst = sim_leaf_at((lx + SIM_WIDE - 1u) % SIM_WIDE, ly);
+		return 1;
+	}
+	if (action == (uint16_t)PROTO_ACTION_D && x == SIM_SIDE - 1) {
+		*nx = 0;
+		*dst = sim_leaf_at((lx + 1u) % SIM_WIDE, ly);
+		return 1;
+	}
+	if (action == (uint16_t)PROTO_ACTION_S && y == 0) {
+		*ny = SIM_SIDE - 1;
+		*dst = sim_leaf_at(lx, (ly + SIM_WIDE - 1u) % SIM_WIDE);
+		return 1;
+	}
+	if (action == (uint16_t)PROTO_ACTION_W && y == SIM_SIDE - 1) {
+		*ny = 0;
+		*dst = sim_leaf_at(lx, (ly + 1u) % SIM_WIDE);
+		return 1;
+	}
+	if (action == (uint16_t)PROTO_ACTION_W)
+		*ny = y + 1;
+	else if (action == (uint16_t)PROTO_ACTION_S)
+		*ny = y - 1;
+	else if (action == (uint16_t)PROTO_ACTION_A)
+		*nx = x - 1;
+	else if (action == (uint16_t)PROTO_ACTION_D)
+		*nx = x + 1;
+	else
+		return 0;
+	return 0;
+}
+
+static int is_step(uint16_t action)
+{
+	return action == (uint16_t)PROTO_ACTION_W || action == (uint16_t)PROTO_ACTION_A ||
+	       action == (uint16_t)PROTO_ACTION_S || action == (uint16_t)PROTO_ACTION_D;
+}
+
+static void log_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int during_local)
+{
+	struct sim_attach_trace *row;
+
+	pthread_mutex_lock(&rt->mu);
+	if (rt->attach_n < SIM_ATTACH_CAP) {
+		row = &rt->attach_log[rt->attach_n++];
+		row->src = src;
+		row->dst = dst;
+		row->src_phase = __atomic_load_n(&rt->dir[src].phase, __ATOMIC_ACQUIRE);
+		row->during_local = during_local ? 1u : 0u;
+		row->worker = tls_worker;
+	}
+	pthread_mutex_unlock(&rt->mu);
+}
+
+static int arrival_dir(uint32_t src, uint32_t dst)
+{
+	int dx = (int)sim_leaf_lx(dst) - (int)sim_leaf_lx(src);
+	int dy = (int)sim_leaf_ly(dst) - (int)sim_leaf_ly(src);
+
+	if (dx == 3)
+		dx = -1;
+	if (dx == -3)
+		dx = 1;
+	if (dy == 3)
+		dy = -1;
+	if (dy == -3)
+		dy = 1;
+	if (dx == 1)
+		return DIR_W;
+	if (dx == -1)
+		return DIR_E;
+	if (dy == 1)
+		return DIR_S;
+	if (dy == -1)
+		return DIR_N;
+	return -1;
+}
+
+static int hold_cross(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t x, int32_t y,
+		      int32_t back_x, int32_t back_y, uint32_t src_owner, const struct ruleset6_body *body)
+{
+	uint32_t i;
+
+	pthread_mutex_lock(&rt->mu);
+	for (i = 0; i < SIM_CROSS_CAP; i++) {
+		if (rt->cross[i].state != CROSS_EMPTY)
+			continue;
+		memset(&rt->cross[i], 0, sizeof rt->cross[i]);
+		rt->cross[i].state = CROSS_HELD;
+		rt->cross[i].src = src;
+		rt->cross[i].dst = dst;
+		rt->cross[i].x = x;
+		rt->cross[i].y = y;
+		rt->cross[i].back_x = back_x;
+		rt->cross[i].back_y = back_y;
+		rt->cross[i].src_owner = src_owner;
+		rt->cross[i].body = *body;
+		pthread_mutex_unlock(&rt->mu);
+		return 0;
+	}
+	pthread_mutex_unlock(&rt->mu);
+	say(rt, "crossing table full");
+	return -1;
+}
+
+static void mark_crosses_ready(struct sim_runtime *rt, const uint32_t *snap, uint32_t nsnap)
+{
+	uint32_t i;
+	uint32_t c;
+
+	pthread_mutex_lock(&rt->mu);
+	for (i = 0; i < nsnap; i++)
+		__atomic_store_n(&rt->dir[snap[i]].phase, 1u, __ATOMIC_RELEASE);
+	for (c = 0; c < SIM_CROSS_CAP; c++) {
+		int mine = 0;
+
+		if (rt->cross[c].state != CROSS_HELD)
+			continue;
+		for (i = 0; i < nsnap; i++) {
+			if (snap[i] == rt->cross[c].src)
+				mine = 1;
+		}
+		if (!mine)
+			continue;
+		rt->cross[c].state = CROSS_READY;
+		wake_worker(rt, leaf_owner(rt, rt->cross[c].dst));
+	}
+	pthread_cond_broadcast(&rt->cross_cv);
+	pthread_mutex_unlock(&rt->mu);
+}
+
+static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t x, int32_t y,
+		     int32_t back_x, int32_t back_y, const struct ruleset6_body *body, int during_local,
+		     uint32_t src_owner)
+{
+	int dir;
+	int ok;
+
+	if (!rt->leaf[dst].present) {
+		post_generate(rt, dst);
+		if (wait_present(rt, dst, NULL) != 0)
+			return -1;
+	}
+	log_attach(rt, src, dst, during_local);
+	if (rt->fns.use != NULL)
+		rt->fns.use(rt->leaf[dst].world);
+	ok = rt->fns.attach(rt->leaf[dst].world, body, x, y);
+	if (ok != 0) {
+		say(rt, "attach failed");
+		if (rt->leaf[src].world != NULL && rt->fns.attach != NULL) {
+			if (rt->fns.use != NULL)
+				rt->fns.use(rt->leaf[src].world);
+			if (rt->fns.attach(rt->leaf[src].world, body, back_x, back_y) == 0)
+				close_leaf(rt, src);
+		}
+		return -1;
+	}
+	dir = arrival_dir(src, dst);
+	if (src_owner != leaf_owner(rt, dst)) {
+		rt->leaf[dst].tick_arrivals++;
+		if (dir >= 0)
+			rt->leaf[dst].tick_edge[dir]++;
+	}
+	post_neighbors(rt, dst);
+	close_leaf(rt, dst);
+	return 0;
+}
+
+static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot,
+		      int session, uint64_t *waited)
+{
+	struct proto_enter entered;
+	struct proto_capability cap;
+	int have_enter = 0;
+	int have_cap = 0;
+	void *world;
+	int32_t x = 0;
+	int32_t y = 0;
+	uint64_t object_id = 0;
+
+	world = rt->leaf[leaf].world;
+	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER && session >= 0) {
+		struct proto_control_session *s = &rt->region->session[session];
+
+		if (pthread_mutex_lock(&s->mu) == 0) {
+			entered = s->enter;
+			have_enter = 1;
+			pthread_mutex_unlock(&s->mu);
+		}
+	}
+	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER &&
+	    (!have_enter || entered.spawn_len == 0) && leaf != SIM_SPAWN_LEAF) {
+		push_slot(rt, SIM_SPAWN_LEAF, slot);
+		return;
+	}
+	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER && !rt->leaf[leaf].present) {
+		post_generate(rt, leaf);
+		if (wait_present(rt, leaf, waited) != 0)
+			return;
+		world = rt->leaf[leaf].world;
+	}
+	if (world == NULL || rt->fns.apply == NULL)
+		return;
+	if (needs_body(slot->action_id)) {
+		if (locate_actor(rt, world, slot->actor_id, &x, &y, &object_id) != 0)
+			return;
+	}
+	if (is_step(slot->action_id)) {
+		int32_t nx;
+		int32_t ny;
+		uint32_t dst = leaf;
+		struct ruleset6_body body;
+
+		if (step_out(slot->action_id, x, y, leaf, &nx, &ny, &dst)) {
+			uint32_t mine = leaf_owner(rt, leaf);
+
+			if (rt->fns.detach == NULL || rt->fns.attach == NULL)
+				return;
+			if (rt->fns.use != NULL)
+				rt->fns.use(world);
+			memset(&body, 0, sizeof body);
+			if (rt->fns.detach(world, object_id, &body) != 0)
+				return;
+			rt->leaf[leaf].tick_commands++;
+			if (leaf_owner(rt, dst) == mine) {
+				if (do_attach(rt, leaf, dst, nx, ny, x, y, &body, 1, mine) != 0)
+					close_leaf(rt, leaf);
+			} else {
+				close_leaf(rt, leaf);
+				if (hold_cross(rt, leaf, dst, nx, ny, x, y, mine, &body) != 0) {
+					if (rt->fns.use != NULL)
+						rt->fns.use(world);
+					rt->fns.attach(world, &body, x, y);
+					close_leaf(rt, leaf);
+				}
+			}
+			return;
+		}
+	}
+	if (slot->action_id == (uint16_t)PROTO_ACTION_CAPABILITY && session >= 0 &&
+	    slot->reserved1 < PROTO_ACTOR_CAP) {
+		struct proto_control_session *s = &rt->region->session[session];
+
+		if (pthread_mutex_lock(&s->mu) == 0) {
+			cap = s->capability[slot->reserved1];
+			have_cap = cap.nbytes > 0;
+			pthread_mutex_unlock(&s->mu);
+		}
+	}
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	if (have_enter && rt->fns.note_enter != NULL)
+		rt->fns.note_enter(&entered);
+	else if (rt->fns.note_enter != NULL)
+		rt->fns.note_enter(NULL);
+	if (slot->action_id == (uint16_t)PROTO_ACTION_CAPABILITY && !have_cap) {
+		if (rt->fns.drop_duplicate != NULL)
+			rt->fns.drop_duplicate(world, slot);
+	} else if (have_cap && rt->fns.apply_capability != NULL) {
+		rt->fns.apply_capability(world, slot, cap.bytes, cap.nbytes);
+		if (rt->fns.note_enter != NULL)
+			rt->fns.note_enter(NULL);
+	} else {
+		rt->fns.apply(world, slot);
+		if (rt->fns.note_enter != NULL)
+			rt->fns.note_enter(NULL);
+		if (slot->action_id == (uint16_t)PROTO_ACTION_SCAN && rt->fns.take_scan != NULL &&
+		    session >= 0) {
+			struct proto_scan_text scan;
+			struct proto_control_session *s = &rt->region->session[session];
+
+			rt->fns.take_scan(&scan);
+			if (pthread_mutex_lock(&s->mu) == 0) {
+				s->scan = scan;
+				pthread_mutex_unlock(&s->mu);
+			}
+		}
+	}
+	rt->leaf[leaf].tick_commands++;
+	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER) {
+		int32_t px;
+		int32_t py;
+		uint64_t id = 0;
+
+		if (locate_actor(rt, world, slot->actor_id, &px, &py, &id) == 0)
+			post_neighbors(rt, leaf);
+	}
+}
+
+struct qlim {
+	uint32_t base;
+	uint32_t local;
+	uint32_t limit;
+};
+
+static void drain_local(struct sim_runtime *rt, const uint32_t *snap, uint32_t nsnap, uint64_t *waited)
+{
+	struct qlim lim[SIM_LEAVES];
+	uint64_t seen[SIM_LEAVES * 64];
+	uint32_t seen_n = 0;
+	uint32_t i;
+	uint32_t rr;
+
+	memset(lim, 0, sizeof lim);
+	for (i = 0; i < nsnap; i++) {
+		struct proto_leaf_queue *lq = &rt->slab->leaf[snap[i]];
+
+		if (pthread_mutex_lock(&lq->mu) != 0)
+			continue;
+		lim[snap[i]].base = lq->queue.read_index;
+		lim[snap[i]].local = lq->queue.read_index;
+		lim[snap[i]].limit = lq->queue.write_index;
+		pthread_mutex_unlock(&lq->mu);
+	}
+	rr = rt->cursor[tls_worker < SIM_WORKERS ? tls_worker : 0];
+	for (;;) {
+		int found = 0;
+		uint32_t n;
+
+		for (n = 0; n < nsnap; n++) {
+			uint32_t s = snap[(rr + n) % nsnap];
+			struct proto_action slot;
+			int session;
+			int again = 0;
+			int tracked;
+			uint32_t k;
+
+			if (lim[s].local == lim[s].limit)
+				continue;
+			slot = rt->slab->leaf[s].queue.slot[lim[s].local % PROTO_QUEUE_CAP];
+			tracked = slot.action_id != (uint16_t)PROTO_ACTION_ENTER &&
+				  slot.action_id != (uint16_t)PROTO_ACTION_LEAVE;
+			for (k = 0; k < seen_n; k++) {
+				if (seen[k] == slot.actor_id) {
+					again = 1;
+					break;
+				}
+			}
+			session = find_session(rt, slot.actor_id);
+			lim[s].local++;
+			if (tracked && again && slot.actor_id != 0) {
+				if (rt->fns.drop_duplicate != NULL && rt->leaf[s].world != NULL)
+					rt->fns.drop_duplicate(rt->leaf[s].world, &slot);
+			} else {
+				if (tracked && slot.actor_id != 0 &&
+				    seen_n < (uint32_t)(sizeof seen / sizeof seen[0]))
+					seen[seen_n++] = slot.actor_id;
+				apply_one(rt, s, &slot, session, waited);
+			}
+			found = 1;
+			rr = (n + 1u) % nsnap;
+			break;
+		}
+		if (!found)
+			break;
+	}
+	if (tls_worker < SIM_WORKERS)
+		rt->cursor[tls_worker] = rr;
+	for (i = 0; i < nsnap; i++) {
+		struct proto_leaf_queue *lq;
+		uint32_t index = snap[i];
+
+		if (lim[index].local == lim[index].base)
+			continue;
+		lq = &rt->slab->leaf[index];
+		while (pthread_mutex_lock(&lq->mu) != 0)
+			continue;
+		lq->queue.read_index = lim[index].local;
+		pthread_mutex_unlock(&lq->mu);
+	}
+}
+
+static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t nsnap, uint64_t *waited)
+{
+	uint32_t guard = 0;
+
+	while (guard++ < SIM_CROSS_CAP) {
+		uint32_t c;
+		int found = 0;
+		struct cross_slot slot;
+		int mine = 0;
+		uint32_t i;
+		uint64_t t0;
+
+		pthread_mutex_lock(&rt->mu);
+		for (c = 0; c < SIM_CROSS_CAP; c++) {
+			if (rt->cross[c].state != CROSS_READY)
+				continue;
+			for (i = 0; i < nsnap; i++) {
+				if (snap[i] == rt->cross[c].dst)
+					mine = 1;
+			}
+			if (!mine)
+				continue;
+			t0 = mono_ns();
+			while (rt->cross[c].state == CROSS_READY &&
+			       __atomic_load_n(&rt->dir[rt->cross[c].src].phase, __ATOMIC_ACQUIRE) !=
+				       1u &&
+			       !__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE)) {
+				struct timespec ts;
+
+				clock_gettime(CLOCK_REALTIME, &ts);
+				ts.tv_nsec += 20000000L;
+				if (ts.tv_nsec >= 1000000000L) {
+					ts.tv_sec++;
+					ts.tv_nsec -= 1000000000L;
+				}
+				pthread_cond_timedwait(&rt->cross_cv, &rt->mu, &ts);
+			}
+			if (waited != NULL)
+				*waited += mono_ns() - t0;
+			if (rt->cross[c].state != CROSS_READY)
+				continue;
+			slot = rt->cross[c];
+			rt->cross[c].state = CROSS_EMPTY;
+			found = 1;
+			break;
+		}
+		pthread_mutex_unlock(&rt->mu);
+		if (!found || __atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE))
+			break;
+		if (do_attach(rt, slot.src, slot.dst, slot.x, slot.y, slot.back_x, slot.back_y,
+			      &slot.body, 0, slot.src_owner) != 0)
+			continue;
+	}
+}
+
+static void apply_releases(struct sim_runtime *rt, const uint32_t *snap, uint32_t nsnap)
+{
+	uint32_t i;
+
+	for (i = 0; i < nsnap; i++) {
+		uint32_t index = snap[i];
+		uint32_t to;
+		uint32_t from;
+		uint32_t actors;
+		uint32_t current;
+		int on = 0;
+
+		pthread_mutex_lock(&rt->mu);
+		if (rt->release_on[index] && leaf_owner(rt, index) == tls_worker) {
+			to = rt->release_to[index];
+			from = tls_worker;
+			rt->release_on[index] = 0;
+			if (rt->incoming[to] > 0)
+				rt->incoming[to]--;
+			on = 1;
+		}
+		pthread_mutex_unlock(&rt->mu);
+		if (!on)
+			continue;
+		__atomic_store_n(&rt->dir[index].owner, to, __ATOMIC_RELEASE);
+		actors = count_actors(rt, rt->leaf[index].world);
+		current = rt->sum_commands[index] + rt->sum_actors[index] + rt->sum_arrivals[index];
+		if (current == 0)
+			current = actors;
+		admin_leaf(rt, index, current, actors);
+		(void)from;
+		if (rt->slab != NULL) {
+			struct proto_action_queue *q = &rt->slab->leaf[index].queue;
+
+			if (q->write_index != q->read_index)
+				wake_worker(rt, to);
+		}
+		wake_worker(rt, to);
+	}
+}
+
+static int worker_has_work(struct sim_runtime *rt, uint32_t worker, int *commands, int *arrivals,
+			   int *gen, int *rels)
+{
+	uint32_t i;
+
+	*commands = 0;
+	*arrivals = 0;
+	*gen = 0;
+	*rels = 0;
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (leaf_owner(rt, i) != worker)
+			continue;
+		if (rt->slab != NULL &&
+		    rt->slab->leaf[i].queue.write_index != rt->slab->leaf[i].queue.read_index)
+			*commands = 1;
+		if (rt->gen_state[i] == GEN_READY)
+			*gen = 1;
+		if (rt->release_on[i])
+			*rels = 1;
+	}
+	for (i = 0; i < SIM_CROSS_CAP; i++) {
+		if (rt->cross[i].state == CROSS_EMPTY)
+			continue;
+		if (leaf_owner(rt, rt->cross[i].dst) == worker ||
+		    leaf_owner(rt, rt->cross[i].src) == worker)
+			*arrivals = 1;
+	}
+	return *commands || *arrivals || *gen || *rels;
+}
+
+static void publish_stats(struct sim_runtime *rt, uint32_t worker, const uint32_t *snap, uint32_t nsnap,
+			  uint64_t local_ns, uint64_t wait_ns)
+{
+	uint32_t i;
+
+	pthread_mutex_lock(&rt->mu);
+	rt->sum_local[worker] += local_ns;
+	rt->sum_wait[worker] += wait_ns;
+	for (i = 0; i < nsnap; i++) {
+		uint32_t index = snap[i];
+		int d;
+
+		rt->sum_commands[index] += rt->leaf[index].tick_commands;
+		rt->sum_arrivals[index] += rt->leaf[index].tick_arrivals;
+		rt->sum_actors[index] = count_actors(rt, rt->leaf[index].world);
+		for (d = 0; d < 4; d++) {
+			rt->sum_edge[index][d] += rt->leaf[index].tick_edge[d];
+			rt->leaf[index].tick_edge[d] = 0;
+		}
+		rt->leaf[index].tick_commands = 0;
+		rt->leaf[index].tick_arrivals = 0;
+	}
+	pthread_mutex_unlock(&rt->mu);
+}
+
+static void worker_tick(struct sim_runtime *rt, uint32_t worker)
+{
+	uint32_t snap[SIM_LEAVES];
+	uint32_t nsnap = 0;
+	uint32_t i;
+	uint8_t dirty[SIM_LEAVES];
+	int commands = 0;
+	int arrivals = 0;
+	int gen = 0;
+	int rels = 0;
+	int paused = 0;
+	uint64_t t0;
+	uint64_t waited = 0;
+	uint64_t local_ns;
+
+	pthread_mutex_lock(&rt->mu);
+	worker_has_work(rt, worker, &commands, &arrivals, &gen, &rels);
+	pthread_mutex_unlock(&rt->mu);
+	if (rt->region != NULL)
+		paused = __atomic_load_n(&rt->region->paused, __ATOMIC_ACQUIRE) != 0;
+	if (!commands && !arrivals && !gen) {
+		if (rels) {
+			for (i = 0; i < SIM_LEAVES; i++) {
+				if (leaf_owner(rt, i) == worker)
+					snap[nsnap++] = i;
+			}
+			apply_releases(rt, snap, nsnap);
+		}
+		return;
+	}
+	if (paused && !commands && !gen) {
+		for (i = 0; i < SIM_LEAVES; i++) {
+			if (leaf_owner(rt, i) == worker) {
+				snap[nsnap++] = i;
+				rt->owner_at_local[i] = worker;
+			}
+		}
+		run_arrival(rt, snap, nsnap, &waited);
+		for (i = 0; i < nsnap; i++)
+			__atomic_store_n(&rt->dir[snap[i]].phase, 1u, __ATOMIC_RELEASE);
+		apply_releases(rt, snap, nsnap);
+		return;
+	}
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (leaf_owner(rt, i) != worker)
+			continue;
+		snap[nsnap++] = i;
+		rt->owner_at_local[i] = worker;
+		__atomic_store_n(&rt->dir[i].phase, 0u, __ATOMIC_RELEASE);
+		if (rt->gen_state[i] == GEN_READY)
+			install_ready(rt, i);
+	}
+	if (nsnap == 0)
+		return;
+	if (rt->region != NULL &&
+	    __atomic_exchange_n(&rt->region->reserved1, 0u, __ATOMIC_ACQ_REL) != 0)
+		rt->full = 1;
+	t0 = mono_ns();
+	drain_local(rt, snap, nsnap, &waited);
+	memset(dirty, 0, sizeof dirty);
+	for (i = 0; i < nsnap; i++) {
+		if (rt->leaf[snap[i]].tick_commands > 0 || rt->leaf[snap[i]].world != NULL)
+			dirty[snap[i]] = 1;
+	}
+	for (i = 0; i < nsnap; i++) {
+		if (!dirty[snap[i]] || rt->leaf[snap[i]].world == NULL)
+			continue;
+		if (rt->stub)
+			continue;
+		close_leaf(rt, snap[i]);
+	}
+	mark_crosses_ready(rt, snap, nsnap);
+	local_ns = mono_ns() - t0;
+	if (local_ns > waited)
+		local_ns -= waited;
+	else
+		local_ns = 0;
+	{
+		uint64_t arrive_wait = 0;
+
+		run_arrival(rt, snap, nsnap, &arrive_wait);
+		waited += arrive_wait;
+	}
+	publish_stats(rt, worker, snap, nsnap, local_ns, waited);
+	rt->full = 0;
+	apply_releases(rt, snap, nsnap);
+}
+
+struct worker_arg {
+	struct sim_runtime *rt;
+	uint32_t worker;
+};
+
+static void *worker_entry(void *arg)
+{
+	struct worker_arg pack = *(struct worker_arg *)arg;
+
+	free(arg);
+	tls_worker = pack.worker;
+	for (;;) {
+		if (__atomic_load_n(&pack.rt->stop, __ATOMIC_ACQUIRE))
+			break;
+		worker_tick(pack.rt, pack.worker);
+		if (__atomic_load_n(&pack.rt->stop, __ATOMIC_ACQUIRE))
+			break;
+		if (pack.rt->slab == NULL)
+			break;
+		pthread_mutex_lock(&pack.rt->slab->wake[pack.worker].mu);
+		if (!__atomic_load_n(&pack.rt->stop, __ATOMIC_ACQUIRE)) {
+			struct timespec ts;
+			int commands = 0;
+			int arrivals = 0;
+			int gen = 0;
+			int rels = 0;
+
+			pthread_mutex_lock(&pack.rt->mu);
+			worker_has_work(pack.rt, pack.worker, &commands, &arrivals, &gen, &rels);
+			pthread_mutex_unlock(&pack.rt->mu);
+			if (!commands && !arrivals && !gen && !rels) {
+				clock_gettime(CLOCK_REALTIME, &ts);
+				ts.tv_nsec += 200000000L;
+				if (ts.tv_nsec >= 1000000000L) {
+					ts.tv_sec++;
+					ts.tv_nsec -= 1000000000L;
+				}
+				pthread_cond_timedwait(&pack.rt->slab->wake[pack.worker].cv,
+						       &pack.rt->slab->wake[pack.worker].mu, &ts);
+			}
+		}
+		pthread_mutex_unlock(&pack.rt->slab->wake[pack.worker].mu);
+	}
+	return NULL;
+}
+
+static void *generate_main(void *arg)
+{
+	struct sim_runtime *rt = arg;
+
+	for (;;) {
+		uint32_t index = SIM_LEAVES;
+		uint8_t paint[PROTO_SCAFFOLD6_PREVIEW];
+		uint8_t north[10];
+		uint8_t east[10];
+		uint8_t south[10];
+		uint8_t west[10];
+		unsigned char *buf = NULL;
+		size_t n = 0;
+		uint32_t owner;
+		int rc;
+
+		pthread_mutex_lock(&rt->mu);
+		while (!__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE)) {
+			uint32_t i;
+
+			index = SIM_LEAVES;
+			for (i = 0; i < SIM_LEAVES; i++) {
+				if (rt->gen_state[i] == GEN_QUEUED) {
+					index = i;
+					rt->gen_state[i] = GEN_BUSY;
+					break;
+				}
+			}
+			if (index < SIM_LEAVES)
+				break;
+			pthread_cond_wait(&rt->gen_cv, &rt->mu);
+		}
+		pthread_mutex_unlock(&rt->mu);
+		if (index >= SIM_LEAVES || __atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE))
+			break;
+		memcpy(paint, rt->dir[index].preview, sizeof paint);
+		copy_border(rt, index, DIR_N, north);
+		copy_border(rt, index, DIR_E, east);
+		copy_border(rt, index, DIR_S, south);
+		copy_border(rt, index, DIR_W, west);
+		rc = -1;
+		if (rt->fns.generate != NULL)
+			rc = rt->fns.generate(rt->seed, index, paint, north, east, south, west, &buf, &n);
+		pthread_mutex_lock(&rt->mu);
+		if (rc == 0 && buf != NULL) {
+			rt->gen_buf[index] = buf;
+			rt->gen_n[index] = n;
+			rt->gen_state[index] = GEN_READY;
+			rt->gen_calls++;
+		} else {
+			free(buf);
+			rt->gen_state[index] = GEN_IDLE;
+		}
+		owner = leaf_owner(rt, index);
+		pthread_cond_broadcast(&rt->gen_cv);
+		pthread_mutex_unlock(&rt->mu);
+		wake_worker(rt, owner);
+	}
+	return NULL;
+}
+
+static void post_decide(struct sim_runtime *rt, const struct sim_decide_out *out)
+{
+	uint32_t i = 0;
+
+	while (i < out->n) {
+		uint32_t from = out->move[i].from_owner;
+		uint32_t to = out->move[i].to_owner;
+		uint32_t j = i;
+		int posted = 0;
+
+		while (j < out->n && out->move[j].from_owner == from && out->move[j].to_owner == to)
+			j++;
+		pthread_mutex_lock(&rt->mu);
+		if (rt->incoming[to] >= 1u) {
+			pthread_mutex_unlock(&rt->mu);
+			i = j;
+			continue;
+		}
+		rt->incoming[to]++;
+		for (; i < j; i++) {
+			uint32_t leaf = out->move[i].leaf;
+
+			if (rt->release_on[leaf])
+				continue;
+			rt->release_on[leaf] = 1;
+			rt->release_to[leaf] = to;
+			rt->released_window[leaf] = 1;
+			posted = 1;
+		}
+		pthread_mutex_unlock(&rt->mu);
+		if (posted)
+			wake_worker(rt, from);
+	}
+}
+
+static void balancer_once(struct sim_runtime *rt)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t i;
+	int d;
+	int paused = 0;
+
+	if (rt->region != NULL)
+		paused = __atomic_load_n(&rt->region->paused, __ATOMIC_ACQUIRE) != 0;
+	memset(&in, 0, sizeof in);
+	in.paused = paused;
+	pthread_mutex_lock(&rt->mu);
+	for (i = 0; i < SIM_WORKERS; i++) {
+		in.worker[i].local_ns = rt->sum_local[i];
+		in.worker[i].wait_ns = rt->sum_wait[i];
+		in.adopt_full[i] = rt->incoming[i] >= 1u;
+	}
+	for (i = 0; i < SIM_LEAVES; i++) {
+		in.leaf[i].commands = rt->sum_commands[i];
+		in.leaf[i].actors = rt->sum_actors[i];
+		in.leaf[i].arrivals = rt->sum_arrivals[i];
+		in.leaf[i].owner = leaf_owner(rt, i);
+		for (d = 0; d < 4; d++)
+			in.leaf[i].edge[d] = rt->sum_edge[i][d];
+		in.released[i] = rt->released_window[i];
+		in.release_waiting[i] = rt->release_on[i] ? 1u : 0u;
+	}
+	pthread_mutex_unlock(&rt->mu);
+	if (sim_decide(&in, &out) != 0)
+		return;
+	if (out.skipped)
+		return;
+	pthread_mutex_lock(&rt->mu);
+	for (i = 0; i < SIM_WORKERS; i++) {
+		rt->sum_local[i] = 0;
+		rt->sum_wait[i] = 0;
+	}
+	for (i = 0; i < SIM_LEAVES; i++) {
+		rt->sum_commands[i] = 0;
+		rt->sum_actors[i] = 0;
+		rt->sum_arrivals[i] = 0;
+		for (d = 0; d < 4; d++)
+			rt->sum_edge[i][d] = 0;
+		rt->released_window[i] = 0;
+	}
+	pthread_mutex_unlock(&rt->mu);
+	post_decide(rt, &out);
+}
+
+static void *balancer_main(void *arg)
+{
+	struct sim_runtime *rt = arg;
+
+	while (!__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE)) {
+		struct timespec ts;
+
+		pthread_mutex_lock(&rt->bal_mu);
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec += 1;
+		if (!__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE))
+			pthread_cond_timedwait(&rt->bal_cv, &rt->bal_mu, &ts);
+		pthread_mutex_unlock(&rt->bal_mu);
+		if (__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE))
+			break;
+		balancer_once(rt);
+	}
+	return NULL;
+}
+
+static void *flush_main(void *arg)
+{
+	struct sim_runtime *rt = arg;
+
+	for (;;) {
+		unsigned char *bytes = NULL;
+		size_t n = 0;
+		uint32_t index = SIM_LEAVES;
+		char path[PATH_MAX];
+		int nw;
+		int ok = 1;
+
+		pthread_mutex_lock(&rt->flush_mu);
+		for (;;) {
+			uint32_t i;
+
+			if (__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE)) {
+				for (i = 0; i < SIM_LEAVES; i++) {
+					if (!rt->flush_pending[i])
+						continue;
+					bytes = rt->flush_buf[i];
+					n = rt->flush_n[i];
+					rt->flush_buf[i] = NULL;
+					rt->flush_n[i] = 0;
+					rt->flush_pending[i] = 0;
+					index = i;
+					break;
+				}
+				if (index >= SIM_LEAVES) {
+					rt->flush_exited = 1;
+					pthread_cond_broadcast(&rt->flush_cv);
+					pthread_mutex_unlock(&rt->flush_mu);
+					return NULL;
+				}
+				break;
+			}
+			for (i = 0; i < SIM_LEAVES; i++) {
+				if (!rt->flush_pending[i])
+					continue;
+				bytes = rt->flush_buf[i];
+				n = rt->flush_n[i];
+				rt->flush_buf[i] = NULL;
+				rt->flush_n[i] = 0;
+				rt->flush_pending[i] = 0;
+				index = i;
+				break;
+			}
+			if (index < SIM_LEAVES)
+				break;
+			pthread_cond_wait(&rt->flush_cv, &rt->flush_mu);
+		}
+		pthread_mutex_unlock(&rt->flush_mu);
+		if (bytes == NULL)
+			continue;
+		nw = snprintf(path, sizeof path, "%s/leaf/%u.str", rt->store, index);
+		if (nw < 0 || (size_t)nw >= sizeof path || ensure_leaf_dir(rt->store) != 0 ||
+		    write_store(path, bytes, n) != 0)
+			ok = 0;
+		free(bytes);
+		if (!ok && rt->fns.save_result != NULL)
+			rt->fns.save_result(0);
+	}
+}
+
+static int read_scaffold_file(const char *path, unsigned char **out, size_t *n_out)
+{
+	int fd;
+	struct stat st;
+	unsigned char *buf;
+	size_t got = 0;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) != 0 || st.st_size < 0) {
+		close(fd);
+		return -1;
+	}
+	buf = malloc((size_t)st.st_size);
+	if (buf == NULL) {
+		close(fd);
+		return -1;
+	}
+	while (got < (size_t)st.st_size) {
+		ssize_t n = read(fd, buf + got, (size_t)st.st_size - got);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			free(buf);
+			close(fd);
+			return -1;
+		}
+		if (n == 0)
+			break;
+		got += (size_t)n;
+	}
+	close(fd);
+	if (got != (size_t)st.st_size) {
+		free(buf);
+		return -1;
+	}
+	*out = buf;
+	*n_out = got;
+	return 0;
+}
+
+struct sim_runtime *sim_runtime_open(const struct sim_runtime_cfg *cfg)
+{
+	struct sim_runtime *rt;
+	unsigned char *file = NULL;
+	size_t file_n = 0;
+	struct proto_scaffold6_hdr hdr;
+	char path[PATH_MAX];
+	uint32_t stride;
+	size_t bytes;
+	uint32_t i;
+	int n;
+
+	if (cfg == NULL || cfg->store_dir == NULL || cfg->store_dir[0] == '\0')
+		return NULL;
+	rt = calloc(1, sizeof *rt);
+	if (rt == NULL)
+		return NULL;
+	rt->fns = cfg->fns;
+	rt->admin = cfg->admin;
+	rt->admin_ud = cfg->admin_ud;
+	rt->note = cfg->note;
+	rt->region = cfg->region;
+	rt->flush_on = cfg->flush_on;
+	rt->stub = cfg->stub;
+	rt->scaffold_fd = cfg->scaffold_fd;
+	rt->queue_fd = cfg->queue_fd;
+	for (i = 0; i < SIM_LEAVES; i++)
+		rt->owner_at_local[i] = 0xffffffffu;
+	n = snprintf(rt->store, sizeof rt->store, "%s", cfg->store_dir);
+	if (n < 0 || (size_t)n >= sizeof rt->store) {
+		free(rt);
+		return NULL;
+	}
+	n = snprintf(path, sizeof path, "%s/scaffold", cfg->store_dir);
+	if (n < 0 || (size_t)n >= sizeof path || read_scaffold_file(path, &file, &file_n) != 0) {
+		say(rt, "scaffold file missing");
+		free(rt);
+		return NULL;
+	}
+	if (file_n != 1624u || file_n < sizeof hdr) {
+		say(rt, "scaffold file length");
+		free(file);
+		free(rt);
+		return NULL;
+	}
+	memcpy(&hdr, file, sizeof hdr);
+	if (hdr.magic != PROTO_SCAFFOLD6_MAGIC || hdr.version != PROTO_SCAFFOLD6_VERSION ||
+	    hdr.side != SIM_SIDE || hdr.leaves_wide != SIM_WIDE || hdr.branch_tile != 2u ||
+	    hdr.reserved != 0) {
+		say(rt, "scaffold file rejected");
+		free(file);
+		free(rt);
+		return NULL;
+	}
+	rt->seed = hdr.seed;
+	stride = proto_scaffold_stride(proto_map6_image_bytes(SIM_SIDE * SIM_SIDE));
+	bytes = proto_scaffold_mem_bytes(stride);
+	rt->stride = stride;
+	if (ftruncate(cfg->scaffold_fd, (off_t)bytes) != 0 ||
+	    ftruncate(cfg->queue_fd, (off_t)sizeof(struct proto_queue_slab)) != 0) {
+		say(rt, "memfd truncate failed");
+		free(file);
+		free(rt);
+		return NULL;
+	}
+	rt->base = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, cfg->scaffold_fd, 0);
+	rt->base_bytes = bytes;
+	rt->slab_bytes = sizeof(struct proto_queue_slab);
+	rt->slab = mmap(NULL, rt->slab_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, cfg->queue_fd, 0);
+	if (rt->base == MAP_FAILED || rt->slab == MAP_FAILED) {
+		say(rt, "memfd map failed");
+		free(file);
+		free(rt);
+		return NULL;
+	}
+	memset(rt->base, 0, sizeof(struct proto_scaffold_mem_hdr) +
+				    (size_t)SIM_LEAVES * sizeof(struct proto_scaffold_leaf));
+	{
+		struct proto_scaffold_mem_hdr *mem = rt->base;
+
+		mem->magic = PROTO_SCAFFOLD_MEM_MAGIC;
+		mem->version = (uint16_t)PROTO_SCAFFOLD_MEM_VERSION;
+		mem->side = SIM_SIDE;
+		mem->leaves_wide = SIM_WIDE;
+		mem->branch_tile = 2;
+		mem->worker_count = SIM_WORKERS;
+		mem->seed = hdr.seed;
+		mem->leaf_count = SIM_LEAVES;
+		mem->stride = stride;
+		mem->images_off = proto_scaffold_images_off();
+	}
+	rt->dir = (struct proto_scaffold_leaf *)((unsigned char *)rt->base +
+						 sizeof(struct proto_scaffold_mem_hdr));
+	for (i = 0; i < SIM_LEAVES; i++) {
+		memset(&rt->dir[i], 0, sizeof rt->dir[i]);
+		memcpy(rt->dir[i].preview, file + sizeof hdr + (size_t)i * PROTO_SCAFFOLD6_PREVIEW,
+		       PROTO_SCAFFOLD6_PREVIEW);
+		rt->dir[i].owner = sim_cold_owner(i);
+		rt->dir[i].phase = 0;
+		rt->dir[i].present = 0;
+		rt->dir[i].front = 0;
+		rt->dir[i].sequence = 0;
+	}
+	free(file);
+	if (proto_queue_slab_init(rt->slab) != 0) {
+		say(rt, "queue slab init failed");
+		free(rt);
+		return NULL;
+	}
+	pthread_mutex_init(&rt->mu, NULL);
+	pthread_cond_init(&rt->gen_cv, NULL);
+	pthread_cond_init(&rt->cross_cv, NULL);
+	pthread_mutex_init(&rt->flush_mu, NULL);
+	pthread_cond_init(&rt->flush_cv, NULL);
+	pthread_mutex_init(&rt->bal_mu, NULL);
+	pthread_cond_init(&rt->bal_cv, NULL);
+	if (!rt->stub) {
+		for (i = 0; i < SIM_LEAVES; i++) {
+			void *state = NULL;
+			uint64_t nbytes = 0;
+			int nw;
+
+			nw = snprintf(path, sizeof path, "%s/leaf/%u.str", cfg->store_dir, i);
+			if (nw < 0 || (size_t)nw >= sizeof path)
+				continue;
+			if (access(path, R_OK) != 0)
+				continue;
+			rt->leaf[i].on_disk = 1;
+			if (rt->fns.load == NULL || rt->fns.load(path, &state, &nbytes) != 0) {
+				say(rt, "leaf load failed");
+				free(rt);
+				return NULL;
+			}
+			rt->leaf[i].world = state;
+			rt->leaf[i].image_bytes = nbytes;
+			rt->leaf[i].present = 1;
+			if (nbytes > 0 && nbytes <= stride) {
+				void *dst = proto_scaffold_image(rt->base, i, 0);
+
+				memcpy(dst, state, (size_t)nbytes);
+			}
+			__atomic_store_n(&rt->dir[i].present, 1u, __ATOMIC_RELEASE);
+		}
+	}
+	if (rt->region != NULL) {
+		rt->region->map[0].nbytes = bytes;
+		rt->region->map[0].front_offset = 0;
+	}
+	return rt;
+}
+
+int sim_runtime_start(struct sim_runtime *rt)
+{
+	uint32_t i;
+
+	if (rt == NULL)
+		return -1;
+	if (rt->flush_on) {
+		if (pthread_create(&rt->flush_thr, NULL, flush_main, rt) != 0)
+			return -1;
+		rt->flush_started = 1;
+	}
+	for (i = 0; i < SIM_WORKERS; i++) {
+		struct worker_arg *pack = malloc(sizeof *pack);
+
+		if (pack == NULL)
+			return -1;
+		pack->rt = rt;
+		pack->worker = i;
+		if (pthread_create(&rt->worker[i], NULL, worker_entry, pack) != 0) {
+			free(pack);
+			return -1;
+		}
+		rt->workers_on++;
+	}
+	if (!rt->stub && rt->fns.generate != NULL) {
+		if (pthread_create(&rt->generate_thr, NULL, generate_main, rt) != 0)
+			return -1;
+		rt->generate_on = 1;
+	}
+	if (pthread_create(&rt->balancer_thr, NULL, balancer_main, rt) != 0)
+		return -1;
+	rt->balancer_on = 1;
+	return 0;
+}
+
+void sim_runtime_shutdown(struct sim_runtime *rt)
+{
+	uint32_t i;
+
+	if (rt == NULL)
+		return;
+	__atomic_store_n(&rt->stop, 1, __ATOMIC_RELEASE);
+	pthread_mutex_lock(&rt->mu);
+	pthread_cond_broadcast(&rt->gen_cv);
+	pthread_cond_broadcast(&rt->cross_cv);
+	pthread_mutex_unlock(&rt->mu);
+	pthread_mutex_lock(&rt->bal_mu);
+	pthread_cond_broadcast(&rt->bal_cv);
+	pthread_mutex_unlock(&rt->bal_mu);
+	if (rt->slab != NULL) {
+		for (i = 0; i < SIM_WORKERS; i++) {
+			pthread_mutex_lock(&rt->slab->wake[i].mu);
+			pthread_cond_broadcast(&rt->slab->wake[i].cv);
+			pthread_mutex_unlock(&rt->slab->wake[i].mu);
+		}
+	}
+	for (i = 0; i < (uint32_t)rt->workers_on; i++)
+		pthread_join(rt->worker[i], NULL);
+	rt->workers_on = 0;
+	if (rt->generate_on) {
+		pthread_join(rt->generate_thr, NULL);
+		rt->generate_on = 0;
+	}
+	if (rt->balancer_on) {
+		pthread_join(rt->balancer_thr, NULL);
+		rt->balancer_on = 0;
+	}
+	if (rt->flush_started) {
+		struct timespec ts;
+
+		pthread_mutex_lock(&rt->flush_mu);
+		pthread_cond_broadcast(&rt->flush_cv);
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec += 5;
+		while (!rt->flush_exited) {
+			if (pthread_cond_timedwait(&rt->flush_cv, &rt->flush_mu, &ts) == ETIMEDOUT)
+				break;
+		}
+		pthread_mutex_unlock(&rt->flush_mu);
+		pthread_join(rt->flush_thr, NULL);
+		rt->flush_started = 0;
+	}
+}
+
+struct proto_queue_slab *sim_runtime_slab(struct sim_runtime *rt)
+{
+	return rt == NULL ? NULL : rt->slab;
+}
+
+uint32_t sim_runtime_present(const struct sim_runtime *rt, uint32_t leaf)
+{
+	if (rt == NULL || leaf >= SIM_LEAVES)
+		return 0;
+	return rt->leaf[leaf].present ? 1u : 0u;
+}
+
+uint32_t sim_runtime_owner(const struct sim_runtime *rt, uint32_t leaf)
+{
+	if (rt == NULL || leaf >= SIM_LEAVES)
+		return 0;
+	return leaf_owner(rt, leaf);
+}
+
+uint32_t sim_runtime_phase(const struct sim_runtime *rt, uint32_t leaf)
+{
+	if (rt == NULL || leaf >= SIM_LEAVES)
+		return 0;
+	return __atomic_load_n(&rt->dir[leaf].phase, __ATOMIC_ACQUIRE);
+}
+
+uint32_t sim_runtime_gen_calls(const struct sim_runtime *rt)
+{
+	if (rt == NULL)
+		return 0;
+	return __atomic_load_n(&rt->gen_calls, __ATOMIC_ACQUIRE);
+}
+
+int sim_runtime_clock(struct sim_runtime *rt, uint64_t *tick, uint64_t *gen, uint64_t *world)
+{
+	uint32_t i;
+
+	if (rt == NULL || tick == NULL || gen == NULL || world == NULL || rt->fns.clock == NULL)
+		return -1;
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (rt->leaf[i].world == NULL)
+			continue;
+		if (rt->fns.use != NULL)
+			rt->fns.use(rt->leaf[i].world);
+		rt->fns.clock(tick, gen, world);
+		return 0;
+	}
+	*tick = 0;
+	*gen = 0;
+	*world = 0;
+	return 0;
+}
+
+int sim_runtime_find_actor(struct sim_runtime *rt, uint64_t actor, uint32_t *leaf, int32_t *x,
+			   int32_t *y)
+{
+	uint32_t i;
+
+	if (rt == NULL || leaf == NULL || x == NULL || y == NULL)
+		return -1;
+	for (i = 0; i < SIM_LEAVES; i++) {
+		uint64_t object_id = 0;
+
+		if (rt->leaf[i].world == NULL)
+			continue;
+		if (locate_actor(rt, rt->leaf[i].world, actor, x, y, &object_id) == 0) {
+			*leaf = i;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+int sim_test_push(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot)
+{
+	return push_slot(rt, leaf, slot);
+}
+
+int sim_test_request_release(struct sim_runtime *rt, uint32_t leaf, uint32_t to_owner)
+{
+	uint32_t from;
+
+	if (rt == NULL || leaf >= SIM_LEAVES || to_owner >= SIM_WORKERS)
+		return -1;
+	from = leaf_owner(rt, leaf);
+	pthread_mutex_lock(&rt->mu);
+	if (rt->incoming[to_owner] >= 1u && !rt->release_on[leaf]) {
+		pthread_mutex_unlock(&rt->mu);
+		return -1;
+	}
+	if (!rt->release_on[leaf])
+		rt->incoming[to_owner]++;
+	rt->release_on[leaf] = 1;
+	rt->release_to[leaf] = to_owner;
+	pthread_mutex_unlock(&rt->mu);
+	wake_worker(rt, from);
+	return 0;
+}
+
+void sim_test_set_world(struct sim_runtime *rt, uint32_t leaf, void *world)
+{
+	if (rt == NULL || leaf >= SIM_LEAVES)
+		return;
+	rt->leaf[leaf].world = world;
+	rt->leaf[leaf].present = world != NULL;
+	__atomic_store_n(&rt->dir[leaf].present, world != NULL ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+uint32_t sim_test_owner_at_local(const struct sim_runtime *rt, uint32_t leaf)
+{
+	if (rt == NULL || leaf >= SIM_LEAVES)
+		return 0xffffffffu;
+	return rt->owner_at_local[leaf];
+}
+
+uint32_t sim_test_attach_count(const struct sim_runtime *rt)
+{
+	if (rt == NULL)
+		return 0;
+	return rt->attach_n;
+}
+
+int sim_test_attach_at(const struct sim_runtime *rt, uint32_t index, struct sim_attach_trace *out)
+{
+	if (rt == NULL || out == NULL || index >= rt->attach_n)
+		return -1;
+	*out = rt->attach_log[index];
+	return 0;
+}
+
+uint32_t sim_test_worker(void)
+{
+	return tls_worker;
+}
+
+uint32_t sim_test_queue_depth(struct sim_runtime *rt, uint32_t leaf)
+{
+	struct proto_action_queue *q;
+
+	if (rt == NULL || rt->slab == NULL || leaf >= SIM_LEAVES)
+		return 0;
+	q = &rt->slab->leaf[leaf].queue;
+	return q->write_index - q->read_index;
+}

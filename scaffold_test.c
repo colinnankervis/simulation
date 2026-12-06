@@ -1,0 +1,871 @@
+/* Decide, phase, and store tests. No MySQL. Stores stay under /tmp.
+ * Leaf 6 is (2,1). Cold owner of branches 0 and 1 is worker 0, so
+ * leaves 6 and 7 share worker 0. Leaf 10 is (2,2), branch 3, worker 1.
+ * West of leaf 6 is leaf 5. An empty ENTER is admitted on leaf 6.
+ */
+
+#include "scaffold.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MS 1000000ull
+
+static int g_fail;
+
+static void fail(const char *msg)
+{
+	fprintf(stderr, "fail: %s\n", g_fail >= 0 ? msg : msg);
+	g_fail++;
+}
+
+static void expect(int cond, const char *msg)
+{
+	if (!cond)
+		fail(msg);
+}
+
+static void dump_moves(const char *name, const struct sim_decide_out *out)
+{
+	uint32_t i;
+
+	fprintf(stderr, "  %s skipped=%d n=%u\n", name, out->skipped, out->n);
+	for (i = 0; i < out->n; i++)
+		fprintf(stderr, "  move leaf %u from %u to %u\n", out->move[i].leaf,
+			out->move[i].from_owner, out->move[i].to_owner);
+}
+
+static void cold_in(struct sim_decide_in *in)
+{
+	uint32_t i;
+
+	memset(in, 0, sizeof *in);
+	for (i = 0; i < SIM_LEAVES; i++)
+		in->leaf[i].owner = sim_cold_owner(i);
+}
+
+/* `leaves` is the expected set. Order does not matter. */
+static int same_moves(const struct sim_decide_out *out, const uint32_t *leaves, uint32_t n,
+		      uint32_t from, uint32_t to)
+{
+	uint8_t seen[SIM_LEAVES];
+	uint32_t i;
+
+	if (out->skipped || out->n != n)
+		return 0;
+	memset(seen, 0, sizeof seen);
+	for (i = 0; i < n; i++) {
+		if (leaves[i] >= SIM_LEAVES)
+			return 0;
+		seen[leaves[i]] = 1;
+	}
+	for (i = 0; i < out->n; i++) {
+		uint32_t leaf = out->move[i].leaf;
+
+		if (out->move[i].from_owner != from || out->move[i].to_owner != to)
+			return 0;
+		if (leaf >= SIM_LEAVES || !seen[leaf])
+			return 0;
+		seen[leaf] = 0;
+	}
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (seen[i])
+			return 0;
+	}
+	return 1;
+}
+
+static void test_geometry(void)
+{
+	uint32_t i;
+	int worker2 = 0;
+
+	expect(sim_leaf_at(2, 1) == 6u, "leaf (2,1) is 6");
+	expect(sim_leaf_at(3, 1) == 7u, "leaf (3,1) is 7");
+	expect(sim_leaf_at(1, 1) == 5u, "leaf (1,1) is 5");
+	expect(sim_leaf_at(2, 2) == 10u, "leaf (2,2) is 10");
+	expect(sim_leaf_at(0, 1) == 4u, "leaf (0,1) is 4");
+	expect(sim_cold_owner(6) == 0u, "leaf 6 cold owner is worker 0");
+	expect(sim_cold_owner(7) == 0u, "leaf 7 cold owner is worker 0");
+	expect(sim_cold_owner(5) == 0u, "leaf 5 cold owner is worker 0");
+	expect(sim_cold_owner(10) == 1u, "leaf 10 cold owner is worker 1");
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (sim_cold_owner(i) == 2u)
+			worker2 = 1;
+	}
+	expect(!worker2, "worker 2 owns nothing at cold start");
+}
+
+/* Wait above local time on the cut. The lighter side is branch 0. */
+static void test_merge(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t leaves[4] = { 0u, 1u, 4u, 5u };
+
+	cold_in(&in);
+	in.worker[0].local_ns = 2u * MS;
+	in.worker[0].wait_ns = 3u * MS;
+	in.worker[1].local_ns = 10u * MS;
+	expect(sim_decide(&in, &out) == 0, "merge decide");
+	if (!same_moves(&out, leaves, 4, 0, 1)) {
+		fail("merge moves branch 0 onto worker 1");
+		dump_moves("merge", &out);
+	}
+}
+
+/* Busiest worker is more than twice its neighbor. Target is half the
+ * excess, weight 2. On the cold torus every leaf worker 0 owns touches
+ * worker 1, so the border is all eight. Leaf 4 weighs 3 and stays,
+ * because adding it passes the cap. The other seven weigh 2.
+ */
+static void test_split(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t leaves[7] = { 0u, 1u, 2u, 3u, 5u, 6u, 7u };
+
+	cold_in(&in);
+	in.worker[0].local_ns = 10u * MS;
+	in.worker[1].local_ns = 1u * MS;
+	in.leaf[4].actors = 3;
+	in.leaf[5].actors = 2;
+	expect(sim_decide(&in, &out) == 0, "split decide");
+	if (!same_moves(&out, leaves, 7, 0, 1)) {
+		fail("split moves the border strip of weight 2");
+		dump_moves("split", &out);
+	}
+}
+
+/* A busy branch with no lighter neighbor seeds the empty worker. */
+static void test_seed(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t leaves[4] = { 0u, 1u, 4u, 5u };
+
+	cold_in(&in);
+	in.worker[0].local_ns = 2u * MS;
+	in.worker[1].local_ns = 3u * MS;
+	in.leaf[0].actors = 2;
+	expect(sim_decide(&in, &out) == 0, "seed decide");
+	if (!same_moves(&out, leaves, 4, 0, 2)) {
+		fail("seed moves branch 0 onto worker 2");
+		dump_moves("seed", &out);
+	}
+}
+
+static void test_seed_small(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+
+	cold_in(&in);
+	in.worker[0].local_ns = 2u * MS;
+	in.worker[1].local_ns = 3u * MS;
+	in.leaf[0].actors = 1;
+	expect(sim_decide(&in, &out) == 0, "small seed decide");
+	if (out.skipped || out.n != 0) {
+		fail("a branch with fewer than 2 actors stays put");
+		dump_moves("seed-small", &out);
+	}
+}
+
+/* The only heavy leaf is the middle of a row. Giving it away would
+ * split the donor, and it is heavier than the half-excess cap.
+ */
+static void test_enclave(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t i;
+
+	memset(&in, 0, sizeof in);
+	for (i = 0; i < SIM_LEAVES; i++)
+		in.leaf[i].owner = 1u;
+	in.leaf[0].owner = 0u;
+	in.leaf[1].owner = 0u;
+	in.leaf[2].owner = 0u;
+	in.leaf[1].actors = 5;
+	in.worker[0].local_ns = 10u * MS;
+	in.worker[1].local_ns = 1u * MS;
+	expect(sim_decide(&in, &out) == 0, "enclave decide");
+	if (out.skipped || out.n != 0) {
+		fail("enclave is refused");
+		dump_moves("enclave", &out);
+	}
+}
+
+static void test_pause(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+
+	cold_in(&in);
+	in.paused = 1;
+	in.worker[0].local_ns = 50u * MS;
+	in.worker[0].wait_ns = 80u * MS;
+	in.leaf[0].actors = 4;
+	expect(sim_decide(&in, &out) == 0, "pause decide");
+	expect(out.skipped == 1 && out.n == 0, "pause posts nothing");
+}
+
+/* Leaf 4 is the only leaf worker 0 owns, and it was released. */
+static void test_released(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t i;
+	uint32_t leaf4[1] = { 4u };
+
+	memset(&in, 0, sizeof in);
+	for (i = 0; i < SIM_LEAVES; i++)
+		in.leaf[i].owner = 1u;
+	in.leaf[4].owner = 0u;
+	in.worker[0].local_ns = 1u * MS;
+	in.worker[0].wait_ns = 2u * MS;
+	in.worker[1].local_ns = 10u * MS;
+	expect(sim_decide(&in, &out) == 0, "unreleased decide");
+	if (!same_moves(&out, leaf4, 1, 0, 1)) {
+		fail("an unreleased leaf 4 moves onto worker 1");
+		dump_moves("unreleased", &out);
+	}
+	in.released[4] = 1;
+	expect(sim_decide(&in, &out) == 0, "released decide");
+	if (out.skipped || out.n != 0) {
+		fail("a leaf released this window stays put");
+		dump_moves("released", &out);
+	}
+}
+
+/* Two donors border worker 1. The higher-score cut takes the receiver. */
+static void test_one_receiver(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t i;
+	uint32_t leaf4[1] = { 4u };
+
+	memset(&in, 0, sizeof in);
+	for (i = 0; i < SIM_LEAVES; i++)
+		in.leaf[i].owner = 1u;
+	in.leaf[4].owner = 0u;
+	in.leaf[12].owner = 2u;
+	in.worker[0].local_ns = 1u * MS;
+	in.worker[0].wait_ns = 3u * MS;
+	in.worker[2].local_ns = 1u * MS;
+	in.worker[2].wait_ns = 3u * MS;
+	in.worker[1].local_ns = 20u * MS;
+	in.leaf[4].edge[0] = 10;
+	expect(sim_decide(&in, &out) == 0, "receiver decide");
+	if (!same_moves(&out, leaf4, 1, 0, 1)) {
+		fail("one receiver gets one move");
+		dump_moves("receiver", &out);
+	}
+}
+
+struct stub_body {
+	int live;
+	uint64_t actor;
+	uint64_t object_id;
+	int32_t x;
+	int32_t y;
+};
+
+struct apply_rec {
+	uint32_t worker;
+	uint16_t action;
+};
+
+static struct apply_rec apply_recs[8];
+static uint32_t apply_n;
+
+static int stub_locate(void *state, uint64_t actor, int32_t *x, int32_t *y, uint64_t *object_id)
+{
+	struct stub_body *body = state;
+
+	if (body == NULL || !body->live || body->actor != actor)
+		return -1;
+	*x = body->x;
+	*y = body->y;
+	*object_id = body->object_id;
+	return 0;
+}
+
+static uint32_t stub_actors(void *state)
+{
+	struct stub_body *body = state;
+
+	return body != NULL && body->live ? 1u : 0u;
+}
+
+static int stub_detach(void *state, uint64_t object_id, struct ruleset6_body *out)
+{
+	struct stub_body *body = state;
+
+	if (body == NULL || !body->live || body->object_id != object_id || out == NULL)
+		return -1;
+	memset(out, 0, sizeof *out);
+	out->object_id = body->object_id;
+	out->actor_id = body->actor;
+	body->live = 0;
+	return 0;
+}
+
+static int stub_attach(void *state, const struct ruleset6_body *in, int32_t x, int32_t y)
+{
+	struct stub_body *body = state;
+
+	if (body == NULL || in == NULL || body->live)
+		return -1;
+	body->live = 1;
+	body->object_id = in->object_id;
+	body->actor = in->actor_id;
+	body->x = x;
+	body->y = y;
+	return 0;
+}
+
+static void stub_apply(void *state, const struct proto_action *slot)
+{
+	uint32_t n;
+
+	(void)state;
+	n = __atomic_fetch_add(&apply_n, 1u, __ATOMIC_RELAXED);
+	if (slot == NULL || n >= 8u)
+		return;
+	apply_recs[n].worker = sim_test_worker();
+	apply_recs[n].action = slot->action_id;
+}
+
+static void note_line(const char *line)
+{
+	fprintf(stderr, "sim: %s\n", line);
+}
+
+static int64_t now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000L;
+}
+
+static int make_store(char *dir, size_t cap, const char *prefix)
+{
+	char tmpl[64];
+	char leaf[PATH_MAX];
+	int n;
+
+	n = snprintf(tmpl, sizeof tmpl, "/tmp/%s-XXXXXX", prefix);
+	if (n < 0 || (size_t)n >= sizeof tmpl || mkdtemp(tmpl) == NULL)
+		return -1;
+	n = snprintf(dir, cap, "%s", tmpl);
+	if (n < 0 || (size_t)n >= cap)
+		return -1;
+	n = snprintf(leaf, sizeof leaf, "%s/leaf", dir);
+	if (n < 0 || (size_t)n >= sizeof leaf || mkdir(leaf, 0755) != 0)
+		return -1;
+	return 0;
+}
+
+static int write_all(const char *path, const void *buf, size_t n)
+{
+	const unsigned char *p = buf;
+	int fd;
+	size_t off = 0;
+
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return -1;
+	while (off < n) {
+		ssize_t wrote = write(fd, p + off, n - off);
+
+		if (wrote < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		off += (size_t)wrote;
+	}
+	if (close(fd) != 0)
+		return -1;
+	return 0;
+}
+
+static int write_scaffold(const char *dir)
+{
+	unsigned char file[1624];
+	struct proto_scaffold6_hdr hdr;
+	char path[PATH_MAX];
+	int n;
+
+	memset(file, PROTO_TERRAIN_PLAINS, sizeof file);
+	memset(&hdr, 0, sizeof hdr);
+	hdr.magic = PROTO_SCAFFOLD6_MAGIC;
+	hdr.version = (uint16_t)PROTO_SCAFFOLD6_VERSION;
+	hdr.side = (uint16_t)SIM_SIDE;
+	hdr.seed = 1;
+	hdr.leaves_wide = (uint16_t)SIM_WIDE;
+	hdr.branch_tile = 2;
+	memcpy(file, &hdr, sizeof hdr);
+	n = snprintf(path, sizeof path, "%s/scaffold", dir);
+	if (n < 0 || (size_t)n >= sizeof path)
+		return -1;
+	return write_all(path, file, sizeof file);
+}
+
+static int open_pair(int *queue_fd, int *scaffold_fd)
+{
+	*queue_fd = memfd_create("sim-test-queue", MFD_CLOEXEC);
+	*scaffold_fd = memfd_create("sim-test-scaffold", MFD_CLOEXEC);
+	if (*queue_fd < 0 || *scaffold_fd < 0)
+		return -1;
+	return 0;
+}
+
+static int find_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst,
+		       struct sim_attach_trace *out)
+{
+	uint32_t n = sim_test_attach_count(rt);
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		struct sim_attach_trace row;
+
+		if (sim_test_attach_at(rt, i, &row) != 0)
+			continue;
+		if (row.src == src && row.dst == dst) {
+			*out = row;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static void place(struct stub_body *body, uint64_t actor, int32_t x, int32_t y)
+{
+	body->live = 1;
+	body->actor = actor;
+	body->object_id = actor;
+	body->x = x;
+	body->y = y;
+}
+
+static void test_phase(void)
+{
+	struct sim_runtime_cfg cfg;
+	struct sim_runtime *rt;
+	struct stub_body bodies[SIM_LEAVES];
+	struct proto_action slot;
+	struct sim_attach_trace row;
+	char dir[PATH_MAX];
+	int queue_fd = -1;
+	int scaffold_fd = -1;
+	int64_t deadline;
+	uint32_t leaf = 0;
+	int32_t x = 0;
+	int32_t y = 0;
+	int saw = 0;
+	uint32_t i;
+
+	fprintf(stderr, "phase\n");
+	memset(bodies, 0, sizeof bodies);
+	memset(&cfg, 0, sizeof cfg);
+	apply_n = 0;
+	if (make_store(dir, sizeof dir, "sim-phase") != 0 || write_scaffold(dir) != 0 ||
+	    open_pair(&queue_fd, &scaffold_fd) != 0) {
+		fail("phase store");
+		return;
+	}
+	cfg.store_dir = dir;
+	cfg.scaffold_fd = scaffold_fd;
+	cfg.queue_fd = queue_fd;
+	cfg.stub = 1;
+	cfg.note = note_line;
+	cfg.fns.locate = stub_locate;
+	cfg.fns.actors = stub_actors;
+	cfg.fns.detach = stub_detach;
+	cfg.fns.attach = stub_attach;
+	cfg.fns.apply = stub_apply;
+	rt = sim_runtime_open(&cfg);
+	if (rt == NULL) {
+		fail("phase open");
+		return;
+	}
+	for (i = 0; i < SIM_LEAVES; i++)
+		sim_test_set_world(rt, i, &bodies[i]);
+	place(&bodies[6], 9, 199, 0);
+	if (sim_runtime_start(rt) != 0) {
+		fail("phase start");
+		sim_runtime_shutdown(rt);
+		return;
+	}
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 9;
+	slot.action_id = (uint16_t)PROTO_ACTION_D;
+	slot.seq = 1;
+	expect(sim_test_push(rt, 6, &slot) == 0, "push same-owner step");
+	deadline = now_ms() + 3000;
+	while (now_ms() < deadline && find_attach(rt, 6, 7, &row) != 0)
+		usleep(20000);
+	if (find_attach(rt, 6, 7, &row) != 0) {
+		fail("same-owner step did not attach");
+	} else {
+		expect(row.during_local == 1u, "same-owner step finishes in local");
+		expect(row.src_phase == 0u, "same-owner attach is before local-complete");
+	}
+	deadline = now_ms() + 3000;
+	while (now_ms() < deadline &&
+	       (sim_runtime_find_actor(rt, 9, &leaf, &x, &y) != 0 || leaf != 7u))
+		usleep(20000);
+	expect(sim_runtime_find_actor(rt, 9, &leaf, &x, &y) == 0 && leaf == 7u && x == 0 && y == 0,
+	       "same-owner step lands on leaf 7 local (0,0)");
+
+	place(&bodies[6], 11, 0, 199);
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 11;
+	slot.action_id = (uint16_t)PROTO_ACTION_W;
+	slot.seq = 2;
+	expect(sim_test_push(rt, 6, &slot) == 0, "push foreign step");
+	deadline = now_ms() + 3000;
+	while (now_ms() < deadline && find_attach(rt, 6, 10, &row) != 0)
+		usleep(20000);
+	if (find_attach(rt, 6, 10, &row) != 0) {
+		fail("foreign step did not attach");
+	} else {
+		expect(row.during_local == 0u, "foreign step arrives after local");
+		expect(row.src_phase == 1u, "foreign step waits for local-complete");
+	}
+	deadline = now_ms() + 3000;
+	while (now_ms() < deadline &&
+	       (sim_runtime_find_actor(rt, 11, &leaf, &x, &y) != 0 || leaf != 10u))
+		usleep(20000);
+	expect(sim_runtime_find_actor(rt, 11, &leaf, &x, &y) == 0 && leaf == 10u && x == 0 &&
+		       y == 0,
+	       "foreign step lands on leaf 10 local (0,0)");
+
+	expect(sim_test_request_release(rt, 6, 2) == 0, "request release of leaf 6");
+	deadline = now_ms() + 3000;
+	while (now_ms() < deadline && sim_runtime_owner(rt, 6) != 2u)
+		usleep(20000);
+	expect(sim_runtime_owner(rt, 6) == 2u, "release changes the owner after arrival");
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 11;
+	slot.action_id = (uint16_t)PROTO_ACTION_TRACE_MODE;
+	slot.seq = 3;
+	expect(sim_test_push(rt, 6, &slot) == 0, "push command for the new owner");
+	deadline = now_ms() + 3000;
+	while (now_ms() < deadline) {
+		uint32_t n = __atomic_load_n(&apply_n, __ATOMIC_RELAXED);
+
+		saw = 0;
+		for (i = 0; i < n && i < 8u; i++) {
+			if (apply_recs[i].action == (uint16_t)PROTO_ACTION_TRACE_MODE &&
+			    apply_recs[i].worker == 2u)
+				saw = 1;
+		}
+		if (saw && sim_test_queue_depth(rt, 6) == 0u)
+			break;
+		usleep(20000);
+	}
+	expect(saw, "the new owner drains the same queue");
+	sim_runtime_shutdown(rt);
+	close(queue_fd);
+	close(scaffold_fd);
+}
+
+static void ruleset_fns(struct sim_fns *fns)
+{
+	const struct sim_ruleset *rs = sim_ruleset6_export();
+
+	memset(fns, 0, sizeof *fns);
+	fns->load = rs->load;
+	fns->load_mem = ruleset6_load_mem;
+	fns->apply = rs->apply;
+	fns->save = rs->save;
+	fns->save_result = rs->save_result;
+	fns->generate = rs->generate;
+	fns->use = ruleset6_use;
+	fns->note_enter = ruleset6_note_enter;
+	fns->detach = ruleset6_detach;
+	fns->attach = ruleset6_attach;
+	fns->set_persist = rs->set_persist;
+}
+
+static int plains_store(unsigned char **bytes, size_t *nbytes)
+{
+	const struct sim_ruleset *rs = sim_ruleset6_export();
+	uint8_t paint[PROTO_SCAFFOLD6_PREVIEW];
+
+	memset(paint, PROTO_TERRAIN_PLAINS, sizeof paint);
+	return rs->generate(1, 6, paint, NULL, NULL, NULL, NULL, bytes, nbytes);
+}
+
+static struct proto_control_region *new_region(void)
+{
+	struct proto_control_region *region;
+
+	region = calloc(1, sizeof *region);
+	if (region == NULL || proto_control_region_init(region, 1) != 0)
+		return NULL;
+	region->session[0].enter.actor_id = 42;
+	region->session[0].enter.spawn_len = 0;
+	region->session[0].queue.session_id = 42;
+	return region;
+}
+
+static void push_enter(struct sim_runtime *rt, uint32_t leaf)
+{
+	struct proto_action slot;
+
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 42;
+	slot.action_id = (uint16_t)PROTO_ACTION_ENTER;
+	slot.seq = 1;
+	expect(sim_test_push(rt, leaf, &slot) == 0, "push ENTER");
+}
+
+static int actor_at(struct sim_runtime *rt, uint32_t want, int32_t wx, int32_t wy)
+{
+	uint32_t leaf = 0;
+	int32_t x = 0;
+	int32_t y = 0;
+
+	if (sim_runtime_find_actor(rt, 42, &leaf, &x, &y) != 0)
+		return 0;
+	return leaf == want && x == wx && y == wy;
+}
+
+static int leaf_names_empty(const char *dir)
+{
+	char path[PATH_MAX];
+	DIR *d;
+	struct dirent *de;
+	int n;
+
+	n = snprintf(path, sizeof path, "%s/leaf", dir);
+	if (n < 0 || (size_t)n >= sizeof path)
+		return 0;
+	d = opendir(path);
+	if (d == NULL)
+		return errno == ENOENT;
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+			continue;
+		fprintf(stderr, "  leaf file %s\n", de->d_name);
+		closedir(d);
+		return 0;
+	}
+	closedir(d);
+	return 1;
+}
+
+static void test_nine(void)
+{
+	struct sim_runtime_cfg cfg;
+	struct sim_runtime *rt;
+	struct proto_control_region *region;
+	struct proto_action slot;
+	unsigned char *bytes = NULL;
+	size_t nbytes = 0;
+	char dir[PATH_MAX];
+	char path[PATH_MAX];
+	int queue_fd = -1;
+	int scaffold_fd = -1;
+	int64_t deadline;
+	uint32_t baked[9] = { 1u, 2u, 3u, 5u, 6u, 7u, 9u, 10u, 11u };
+	uint32_t withheld[7] = { 0u, 4u, 8u, 12u, 13u, 14u, 15u };
+	uint32_t i;
+	int n;
+
+	fprintf(stderr, "nine\n");
+	memset(&cfg, 0, sizeof cfg);
+	if (make_store(dir, sizeof dir, "sim-nine") != 0 || write_scaffold(dir) != 0 ||
+	    plains_store(&bytes, &nbytes) != 0 || open_pair(&queue_fd, &scaffold_fd) != 0) {
+		fail("nine store");
+		free(bytes);
+		return;
+	}
+	for (i = 0; i < 9u; i++) {
+		n = snprintf(path, sizeof path, "%s/leaf/%u.str", dir, baked[i]);
+		if (n < 0 || (size_t)n >= sizeof path || write_all(path, bytes, nbytes) != 0) {
+			fail("nine leaf file");
+			free(bytes);
+			return;
+		}
+	}
+	free(bytes);
+	region = new_region();
+	if (region == NULL) {
+		fail("nine region");
+		return;
+	}
+	cfg.store_dir = dir;
+	cfg.scaffold_fd = scaffold_fd;
+	cfg.queue_fd = queue_fd;
+	cfg.region = region;
+	cfg.flush_on = 1;
+	cfg.note = note_line;
+	ruleset_fns(&cfg.fns);
+	rt = sim_runtime_open(&cfg);
+	if (rt == NULL) {
+		fail("nine open");
+		return;
+	}
+	expect(sim_runtime_gen_calls(rt) == 0u, "nine startup does not generate");
+	for (i = 0; i < 9u; i++)
+		expect(sim_runtime_present(rt, baked[i]) == 1u, "baked leaf is present");
+	for (i = 0; i < 7u; i++)
+		expect(sim_runtime_present(rt, withheld[i]) == 0u, "withheld leaf is absent");
+	if (sim_runtime_start(rt) != 0) {
+		fail("nine start");
+		sim_runtime_shutdown(rt);
+		return;
+	}
+	expect(sim_runtime_gen_calls(rt) == 0u, "nine start still has no generate");
+	push_enter(rt, 0);
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !actor_at(rt, 6, 0, 0))
+		usleep(20000);
+	if (!actor_at(rt, 6, 0, 0)) {
+		fail("empty ENTER lands at leaf 6 local (0,0), world (400,200)");
+		fprintf(stderr, "  gen_calls=%u\n", sim_runtime_gen_calls(rt));
+	}
+	expect(sim_runtime_gen_calls(rt) == 0u, "login on baked leaves does not generate");
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 42;
+	slot.action_id = (uint16_t)PROTO_ACTION_A;
+	slot.seq = 2;
+	expect(sim_test_push(rt, 6, &slot) == 0, "push west step");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !actor_at(rt, 5, SIM_SIDE - 1, 0))
+		usleep(20000);
+	expect(actor_at(rt, 5, SIM_SIDE - 1, 0), "west step arrives on leaf 5");
+	n = snprintf(path, sizeof path, "%s/leaf/4.str", dir);
+	deadline = now_ms() + 30000;
+	while (now_ms() < deadline &&
+	       (sim_runtime_present(rt, 4) == 0u || n < 0 || access(path, R_OK) != 0))
+		usleep(20000);
+	expect(sim_runtime_present(rt, 4) == 1u, "admitting on leaf 5 installs leaf 4");
+	expect(n > 0 && access(path, R_OK) == 0, "flush writes leaf/4.str");
+	expect(sim_runtime_gen_calls(rt) == 1u, "only the absent neighbor is generated");
+	for (i = 0; i < 7u; i++) {
+		if (withheld[i] == 4u)
+			continue;
+		expect(sim_runtime_present(rt, withheld[i]) == 0u, "other withheld leaves stay absent");
+	}
+	sim_runtime_shutdown(rt);
+	close(queue_fd);
+	close(scaffold_fd);
+}
+
+static int five_present(struct sim_runtime *rt)
+{
+	return sim_runtime_present(rt, 6) && sim_runtime_present(rt, 5) &&
+	       sim_runtime_present(rt, 2) && sim_runtime_present(rt, 7) &&
+	       sim_runtime_present(rt, 10);
+}
+
+static void test_empty(void)
+{
+	struct sim_runtime_cfg cfg;
+	struct sim_runtime *rt;
+	struct proto_control_region *region;
+	char dir[PATH_MAX];
+	int queue_fd = -1;
+	int scaffold_fd = -1;
+	int64_t deadline;
+	uint32_t i;
+	uint32_t keep[5] = { 2u, 5u, 6u, 7u, 10u };
+	int keep_leaf;
+
+	fprintf(stderr, "empty\n");
+	memset(&cfg, 0, sizeof cfg);
+	if (make_store(dir, sizeof dir, "sim-empty") != 0 || write_scaffold(dir) != 0 ||
+	    open_pair(&queue_fd, &scaffold_fd) != 0) {
+		fail("empty store");
+		return;
+	}
+	region = new_region();
+	if (region == NULL) {
+		fail("empty region");
+		return;
+	}
+	cfg.store_dir = dir;
+	cfg.scaffold_fd = scaffold_fd;
+	cfg.queue_fd = queue_fd;
+	cfg.region = region;
+	cfg.flush_on = 0;
+	cfg.note = note_line;
+	ruleset_fns(&cfg.fns);
+	rt = sim_runtime_open(&cfg);
+	if (rt == NULL) {
+		fail("empty open");
+		return;
+	}
+	expect(sim_runtime_gen_calls(rt) == 0u, "empty startup does not generate");
+	for (i = 0; i < SIM_LEAVES; i++)
+		expect(sim_runtime_present(rt, i) == 0u, "empty startup leaves every leaf absent");
+	if (sim_runtime_start(rt) != 0) {
+		fail("empty start");
+		sim_runtime_shutdown(rt);
+		return;
+	}
+	expect(sim_runtime_gen_calls(rt) == 0u, "empty start still has no generate");
+	push_enter(rt, 0);
+	deadline = now_ms() + 60000;
+	while (now_ms() < deadline && (!actor_at(rt, 6, 0, 0) || !five_present(rt)))
+		usleep(20000);
+	if (!actor_at(rt, 6, 0, 0))
+		fail("empty ENTER generates leaf 6 at local (0,0)");
+	expect(five_present(rt), "ENTER posts leaf 6 and its four neighbors");
+	expect(sim_runtime_gen_calls(rt) >= 5u, "generate ran for the spawned leaf and its neighbors");
+	for (i = 0; i < SIM_LEAVES; i++) {
+		uint32_t k;
+
+		keep_leaf = 0;
+		for (k = 0; k < 5u; k++) {
+			if (keep[k] == i)
+				keep_leaf = 1;
+		}
+		if (!keep_leaf)
+			expect(sim_runtime_present(rt, i) == 0u, "unposted leaves stay absent");
+	}
+	sim_runtime_shutdown(rt);
+	expect(leaf_names_empty(dir), "flush=off leaves the leaf directory empty");
+	close(queue_fd);
+	close(scaffold_fd);
+}
+
+int main(void)
+{
+	test_geometry();
+	test_merge();
+	test_split();
+	test_seed();
+	test_seed_small();
+	test_enclave();
+	test_pause();
+	test_released();
+	test_one_receiver();
+	test_phase();
+	test_nine();
+	test_empty();
+	if (g_fail != 0) {
+		fprintf(stderr, "scaffold_test %d failed\n", g_fail);
+		return 1;
+	}
+	printf("scaffold_test ok\n");
+	return 0;
+}
