@@ -1206,6 +1206,7 @@ static void fill_fns(struct sim_fns *fns)
 	fns->detach = ruleset6_detach;
 	fns->attach = ruleset6_attach;
 	fns->clock = ruleset6_clock;
+	fns->note_crossed = ruleset6_note_crossed;
 }
 
 int main(int argc, char **argv)

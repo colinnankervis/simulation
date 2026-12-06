@@ -152,8 +152,11 @@ copies while the sequence is even and unchanged. It does not take
 
 At the end of a tick the worker calls `apply` with a zeroed action.
 That bumps `sim_tick`, rebuilds the affordance map, bumps
-`generation`, and projects the image. Ruleset 6 publishes a MAP6
-image of that leaf. The trailer symbols are `proto_map6_*`.
+`generation`, and projects the image. A command closes the leaf
+that ran it. Other present leaves stay on the image already
+published. A full map request still closes every present leaf on
+that tick. Ruleset 6 publishes a MAP6 image of that leaf. The
+trailer symbols are `proto_map6_*`.
 
 
 Persistence
@@ -420,9 +423,11 @@ Workers do not lock each other's leaves. East of local x=199 is the
 next leaf's local x=0, modulo 4. West of local x=0 is the previous
 leaf's local x=199. North and south wrap the same way.
 
-A command that names a leaf the body has already left is a
-session-local status. Communication resubmits it after the leaf
-publishes. There is no `PROTO_RESULT` for that case.
+A crossing step records `PROTO_RESULT_OK` on the leaf it left.
+Communication does not apply that step again. A command that
+names a leaf the body has already left, and that publish has no
+`PROTO_RESULT_OK` for it, stays a session-local status.
+Communication resubmits that command after the leaf publishes.
 
 `paused` stays one word. A snapshot already started finishes local,
 arrival, and the tick. At the next boundary a paused worker
@@ -455,8 +460,10 @@ The donor's remainder stays connected. An enclave is refused.
 `generate` returns a buffer. It does not write a file. The flush
 thread is started before the workers and is the only writer of
 `leaf/<index>.str`. flush=off does not start it. A body admitted
-on a leaf posts one job for each absent cardinal neighbor, and one
-job for the destination when that leaf is absent. A background
+on a leaf posts one job for each absent leaf the 9×9 covers from
+that cell, including the diagonal at a corner, and one job for the
+destination when that leaf is absent. An interior cell posts none.
+A later step posts again from the new cell. A background
 thread calls the ruleset. The owner installs the buffer at its next
 phase boundary, publishes, and sets `present`. Present follows that
 install, not the rename. A second job is dropped when the leaf is
@@ -470,7 +477,8 @@ which is leaf (2,1). The ruleset's first walkable scan runs inside
 that leaf. On the plains fixture the body stands at local (0,0),
 world (400, 200). A stored body stays on its cell. An ENTER that
 carries coordinates uses those coordinates. The first ENTER on an
-empty leaf directory generates leaf 6, then posts its four neighbors.
+empty leaf directory generates leaf 6. The body stands at local
+(0, 0), so the window also posts west 5, south 2, and southwest 1.
 
 `sim_decide` is pure. `scaffold_test` covers decide, the phase
 machine on real workers, a nine-file store, and an empty leaf

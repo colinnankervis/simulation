@@ -43,6 +43,8 @@ struct sim_fns {
 	int (*detach)(void *state, uint64_t object_id, struct ruleset6_body *out);
 	int (*attach)(void *state, const struct ruleset6_body *in, int32_t x, int32_t y);
 	void (*clock)(uint64_t *tick, uint64_t *gen, uint64_t *world);
+	/* NULL on a phase-machine stub. A completed crossing records OK. */
+	void (*note_crossed)(void *state, const struct proto_action *slot);
 	/* NULL reads a MAP6 image. A phase-machine stub supplies both. */
 	int (*locate)(void *state, uint64_t actor, int32_t *x, int32_t *y,
 		      uint64_t *object_id);
@@ -145,6 +147,9 @@ uint32_t sim_runtime_owner(const struct sim_runtime *rt, uint32_t leaf);
 uint32_t sim_runtime_phase(const struct sim_runtime *rt, uint32_t leaf);
 uint32_t sim_runtime_gen_calls(const struct sim_runtime *rt);
 int sim_runtime_clock(struct sim_runtime *rt, uint64_t *tick, uint64_t *gen, uint64_t *world);
+int sim_test_leaf_clock(struct sim_runtime *rt, uint32_t leaf, uint64_t *tick);
+/* 1 when the live leaf image has PROTO_RESULT_OK for seq and actor. */
+int sim_test_result_ok(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor);
 int sim_runtime_find_actor(struct sim_runtime *rt, uint64_t actor, uint32_t *leaf, int32_t *x,
 			   int32_t *y);
 

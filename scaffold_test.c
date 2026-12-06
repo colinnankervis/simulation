@@ -6,6 +6,8 @@
 
 #include "scaffold.h"
 
+#include "sim_event.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -601,6 +603,8 @@ static void ruleset_fns(struct sim_fns *fns)
 	fns->detach = ruleset6_detach;
 	fns->attach = ruleset6_attach;
 	fns->set_persist = rs->set_persist;
+	fns->clock = ruleset6_clock;
+	fns->note_crossed = ruleset6_note_crossed;
 }
 
 static int plains_store(unsigned char **bytes, size_t *nbytes)
@@ -671,6 +675,37 @@ static int leaf_names_empty(const char *dir)
 	return 1;
 }
 
+static int access_leaf(const char *dir, uint32_t index)
+{
+	char path[PATH_MAX];
+	int n;
+
+	n = snprintf(path, sizeof path, "%s/leaf/%u.str", dir, index);
+	if (n < 0 || (size_t)n >= sizeof path)
+		return -1;
+	return access(path, R_OK);
+}
+
+static int stable_tick(struct sim_runtime *rt, uint32_t leaf, uint64_t *out)
+{
+	int64_t deadline = now_ms() + 2000;
+	uint64_t a = 0;
+	uint64_t b = 0;
+
+	while (now_ms() < deadline) {
+		if (sim_test_leaf_clock(rt, leaf, &a) != 0)
+			return -1;
+		usleep(20000);
+		if (sim_test_leaf_clock(rt, leaf, &b) != 0)
+			return -1;
+		if (a == b) {
+			*out = b;
+			return 0;
+		}
+	}
+	return -1;
+}
+
 static void test_nine(void)
 {
 	struct sim_runtime_cfg cfg;
@@ -686,7 +721,10 @@ static void test_nine(void)
 	int64_t deadline;
 	uint32_t baked[9] = { 1u, 2u, 3u, 5u, 6u, 7u, 9u, 10u, 11u };
 	uint32_t withheld[7] = { 0u, 4u, 8u, 12u, 13u, 14u, 15u };
+	uint64_t idle_tick = 0;
+	uint64_t tick_after = 0;
 	uint32_t i;
+	int idle_ok = 0;
 	int n;
 
 	fprintf(stderr, "nine\n");
@@ -752,16 +790,65 @@ static void test_nine(void)
 	while (now_ms() < deadline && !actor_at(rt, 5, SIM_SIDE - 1, 0))
 		usleep(20000);
 	expect(actor_at(rt, 5, SIM_SIDE - 1, 0), "west step arrives on leaf 5");
-	n = snprintf(path, sizeof path, "%s/leaf/4.str", dir);
+	/* The body is on leaf 5 before leaf 6's close projects the OK. */
+	deadline = now_ms() + 2000;
+	while (now_ms() < deadline && !sim_test_result_ok(rt, 6, 2, 42))
+		usleep(20000);
+	expect(sim_test_result_ok(rt, 6, 2, 42), "west crossing records OK on leaf 6");
+	expect(sim_runtime_gen_calls(rt) == 0u, "east-edge window stays on baked leaves");
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 42;
+	slot.action_id = (uint16_t)PROTO_ACTION_S;
+	slot.seq = 3;
+	expect(sim_test_push(rt, 5, &slot) == 0, "push south step");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !actor_at(rt, 1, SIM_SIDE - 1, SIM_SIDE - 1))
+		usleep(20000);
+	expect(actor_at(rt, 1, SIM_SIDE - 1, SIM_SIDE - 1), "south step arrives on leaf 1");
+	/* Leaf 5 shares this worker and is now idle. One wave applies
+	 * one command per actor, so each step waits out the last.
+	 */
+	if (stable_tick(rt, 5, &idle_tick) != 0)
+		fail("leaf 5 clock settles after the crossing");
+	else
+		idle_ok = 1;
+	for (i = 0; i < 196u; i++) {
+		int32_t want_x = (int32_t)SIM_SIDE - 1 - (int32_t)i - 1;
+
+		memset(&slot, 0, sizeof slot);
+		slot.actor_id = 42;
+		slot.action_id = (uint16_t)PROTO_ACTION_A;
+		slot.seq = 4u + i;
+		if (sim_test_push(rt, 1, &slot) != 0) {
+			fail("push west along the north edge");
+			break;
+		}
+		deadline = now_ms() + 2000;
+		while (now_ms() < deadline && !actor_at(rt, 1, want_x, (int32_t)SIM_SIDE - 1))
+			usleep(1000);
+		if (!actor_at(rt, 1, want_x, (int32_t)SIM_SIDE - 1)) {
+			fail("west step along the north edge");
+			break;
+		}
+	}
 	deadline = now_ms() + 30000;
 	while (now_ms() < deadline &&
-	       (sim_runtime_present(rt, 4) == 0u || n < 0 || access(path, R_OK) != 0))
+	       (sim_runtime_present(rt, 0) == 0u || sim_runtime_present(rt, 4) == 0u ||
+		access_leaf(dir, 0) != 0 || access_leaf(dir, 4) != 0))
 		usleep(20000);
-	expect(sim_runtime_present(rt, 4) == 1u, "admitting on leaf 5 installs leaf 4");
-	expect(n > 0 && access(path, R_OK) == 0, "flush writes leaf/4.str");
-	expect(sim_runtime_gen_calls(rt) == 1u, "only the absent neighbor is generated");
+	expect(actor_at(rt, 1, 3, SIM_SIDE - 1), "window reaches the west edge");
+	expect(sim_runtime_present(rt, 0) == 1u, "west edge installs leaf 0");
+	expect(sim_runtime_present(rt, 4) == 1u, "corner installs leaf 4");
+	expect(access_leaf(dir, 0) == 0 && access_leaf(dir, 4) == 0, "flush writes the new leaves");
+	expect(sim_runtime_gen_calls(rt) == 2u, "only the two covered leaves are generated");
+	if (idle_ok) {
+		if (sim_test_leaf_clock(rt, 5, &tick_after) != 0)
+			fail("leaf 5 clock");
+		else
+			expect(tick_after == idle_tick, "idle leaf 5 is not closed by the walk");
+	}
 	for (i = 0; i < 7u; i++) {
-		if (withheld[i] == 4u)
+		if (withheld[i] == 0u || withheld[i] == 4u)
 			continue;
 		expect(sim_runtime_present(rt, withheld[i]) == 0u, "other withheld leaves stay absent");
 	}
@@ -770,11 +857,10 @@ static void test_nine(void)
 	close(scaffold_fd);
 }
 
-static int five_present(struct sim_runtime *rt)
+static int window_present(struct sim_runtime *rt)
 {
 	return sim_runtime_present(rt, 6) && sim_runtime_present(rt, 5) &&
-	       sim_runtime_present(rt, 2) && sim_runtime_present(rt, 7) &&
-	       sim_runtime_present(rt, 10);
+	       sim_runtime_present(rt, 2) && sim_runtime_present(rt, 1);
 }
 
 static void test_empty(void)
@@ -787,7 +873,7 @@ static void test_empty(void)
 	int scaffold_fd = -1;
 	int64_t deadline;
 	uint32_t i;
-	uint32_t keep[5] = { 2u, 5u, 6u, 7u, 10u };
+	uint32_t keep[4] = { 1u, 2u, 5u, 6u };
 	int keep_leaf;
 
 	fprintf(stderr, "empty\n");
@@ -825,17 +911,17 @@ static void test_empty(void)
 	expect(sim_runtime_gen_calls(rt) == 0u, "empty start still has no generate");
 	push_enter(rt, 0);
 	deadline = now_ms() + 60000;
-	while (now_ms() < deadline && (!actor_at(rt, 6, 0, 0) || !five_present(rt)))
+	while (now_ms() < deadline && (!actor_at(rt, 6, 0, 0) || !window_present(rt)))
 		usleep(20000);
 	if (!actor_at(rt, 6, 0, 0))
 		fail("empty ENTER generates leaf 6 at local (0,0)");
-	expect(five_present(rt), "ENTER posts leaf 6 and its four neighbors");
-	expect(sim_runtime_gen_calls(rt) >= 5u, "generate ran for the spawned leaf and its neighbors");
+	expect(window_present(rt), "ENTER posts the spawn window, including the diagonal");
+	expect(sim_runtime_gen_calls(rt) >= 4u, "generate ran for the spawn leaf and its window");
 	for (i = 0; i < SIM_LEAVES; i++) {
 		uint32_t k;
 
 		keep_leaf = 0;
-		for (k = 0; k < 5u; k++) {
+		for (k = 0; k < 4u; k++) {
 			if (keep[k] == i)
 				keep_leaf = 1;
 		}

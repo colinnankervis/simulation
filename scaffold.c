@@ -5,6 +5,8 @@
 
 #include "scaffold.h"
 
+#include "view/view.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1144,12 +1146,50 @@ static void post_generate(struct sim_runtime *rt, uint32_t index)
 	wake_worker(rt, leaf_owner(rt, index));
 }
 
-static void post_neighbors(struct sim_runtime *rt, uint32_t index)
+/* Leaves the 9×9 can sample from local (x, y). A corner posts the
+ * diagonal with the two edges. The interior posts nothing.
+ */
+static void post_reach(struct sim_runtime *rt, uint32_t leaf, int32_t x, int32_t y)
 {
-	int d;
+	uint32_t lx;
+	uint32_t ly;
+	uint32_t west_lx;
+	uint32_t east_lx;
+	uint32_t south_ly;
+	uint32_t north_ly;
+	int west;
+	int east;
+	int south;
+	int north;
 
-	for (d = 0; d < 4; d++)
-		post_generate(rt, step_leaf(index, d));
+	if (leaf >= SIM_LEAVES)
+		return;
+	lx = sim_leaf_lx(leaf);
+	ly = sim_leaf_ly(leaf);
+	west = x < (int32_t)PROTO_VIEW6_CENTER;
+	east = x + (int32_t)PROTO_VIEW6_CENTER >= SIM_SIDE;
+	south = y < (int32_t)PROTO_VIEW6_CENTER;
+	north = y + (int32_t)PROTO_VIEW6_CENTER >= SIM_SIDE;
+	west_lx = (lx + SIM_WIDE - 1u) % SIM_WIDE;
+	east_lx = (lx + 1u) % SIM_WIDE;
+	south_ly = (ly + SIM_WIDE - 1u) % SIM_WIDE;
+	north_ly = (ly + 1u) % SIM_WIDE;
+	if (west)
+		post_generate(rt, sim_leaf_at(west_lx, ly));
+	if (east)
+		post_generate(rt, sim_leaf_at(east_lx, ly));
+	if (south)
+		post_generate(rt, sim_leaf_at(lx, south_ly));
+	if (north)
+		post_generate(rt, sim_leaf_at(lx, north_ly));
+	if (west && south)
+		post_generate(rt, sim_leaf_at(west_lx, south_ly));
+	if (west && north)
+		post_generate(rt, sim_leaf_at(west_lx, north_ly));
+	if (east && south)
+		post_generate(rt, sim_leaf_at(east_lx, south_ly));
+	if (east && north)
+		post_generate(rt, sim_leaf_at(east_lx, north_ly));
 }
 
 static int install_ready(struct sim_runtime *rt, uint32_t index)
@@ -1336,7 +1376,8 @@ static int is_step(uint16_t action)
 	       action == (uint16_t)PROTO_ACTION_S || action == (uint16_t)PROTO_ACTION_D;
 }
 
-static void log_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int during_local)
+static void log_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int during_local,
+		       uint32_t src_phase)
 {
 	struct sim_attach_trace *row;
 
@@ -1345,7 +1386,7 @@ static void log_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int d
 		row = &rt->attach_log[rt->attach_n++];
 		row->src = src;
 		row->dst = dst;
-		row->src_phase = __atomic_load_n(&rt->dir[src].phase, __ATOMIC_ACQUIRE);
+		row->src_phase = src_phase;
 		row->during_local = during_local ? 1u : 0u;
 		row->worker = tls_worker;
 	}
@@ -1431,7 +1472,7 @@ static void mark_crosses_ready(struct sim_runtime *rt, const uint32_t *snap, uin
 
 static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t x, int32_t y,
 		     int32_t back_x, int32_t back_y, const struct ruleset6_body *body, int during_local,
-		     uint32_t src_owner)
+		     uint32_t src_owner, uint32_t src_phase)
 {
 	int dir;
 	int ok;
@@ -1441,7 +1482,7 @@ static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t
 		if (wait_present(rt, dst, NULL) != 0)
 			return -1;
 	}
-	log_attach(rt, src, dst, during_local);
+	log_attach(rt, src, dst, during_local, src_phase);
 	if (rt->fns.use != NULL)
 		rt->fns.use(rt->leaf[dst].world);
 	ok = rt->fns.attach(rt->leaf[dst].world, body, x, y);
@@ -1461,7 +1502,7 @@ static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t
 		if (dir >= 0)
 			rt->leaf[dst].tick_edge[dir]++;
 	}
-	post_neighbors(rt, dst);
+	post_reach(rt, dst, x, y);
 	close_leaf(rt, dst);
 	return 0;
 }
@@ -1523,16 +1564,22 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 				return;
 			rt->leaf[leaf].tick_commands++;
 			if (leaf_owner(rt, dst) == mine) {
-				if (do_attach(rt, leaf, dst, nx, ny, x, y, &body, 1, mine) != 0)
+				if (do_attach(rt, leaf, dst, nx, ny, x, y, &body, 1, mine,
+					      __atomic_load_n(&rt->dir[leaf].phase,
+							      __ATOMIC_ACQUIRE)) != 0)
 					close_leaf(rt, leaf);
-			} else {
+				else if (rt->fns.note_crossed != NULL)
+					rt->fns.note_crossed(world, slot);
+			} else if (hold_cross(rt, leaf, dst, nx, ny, x, y, mine, &body) != 0) {
+				if (rt->fns.use != NULL)
+					rt->fns.use(world);
+				rt->fns.attach(world, &body, x, y);
 				close_leaf(rt, leaf);
-				if (hold_cross(rt, leaf, dst, nx, ny, x, y, mine, &body) != 0) {
-					if (rt->fns.use != NULL)
-						rt->fns.use(world);
-					rt->fns.attach(world, &body, x, y);
-					close_leaf(rt, leaf);
-				}
+			} else if (rt->fns.note_crossed != NULL) {
+				/* The wave-end close publishes this OK. A close
+				 * here would publish again with an empty list.
+				 */
+				rt->fns.note_crossed(world, slot);
 			}
 			return;
 		}
@@ -1583,7 +1630,14 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 		uint64_t id = 0;
 
 		if (locate_actor(rt, world, slot->actor_id, &px, &py, &id) == 0)
-			post_neighbors(rt, leaf);
+			post_reach(rt, leaf, px, py);
+	} else if (is_step(slot->action_id)) {
+		int32_t nx = 0;
+		int32_t ny = 0;
+		uint64_t id = 0;
+
+		if (locate_actor(rt, world, slot->actor_id, &nx, &ny, &id) == 0)
+			post_reach(rt, leaf, nx, ny);
 	}
 }
 
@@ -1680,6 +1734,7 @@ static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t n
 		struct cross_slot slot;
 		int mine = 0;
 		uint32_t i;
+		uint32_t phase = 0;
 		uint64_t t0;
 
 		pthread_mutex_lock(&rt->mu);
@@ -1711,6 +1766,12 @@ static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t n
 				*waited += mono_ns() - t0;
 			if (rt->cross[c].state != CROSS_READY)
 				continue;
+			/* The source can enter its next local phase before
+			 * attach runs. Keep the phase that released this wait.
+			 */
+			phase = __atomic_load_n(&rt->dir[rt->cross[c].src].phase, __ATOMIC_ACQUIRE);
+			if (phase != 1u)
+				continue;
 			slot = rt->cross[c];
 			rt->cross[c].state = CROSS_EMPTY;
 			found = 1;
@@ -1720,7 +1781,7 @@ static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t n
 		if (!found || __atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE))
 			break;
 		if (do_attach(rt, slot.src, slot.dst, slot.x, slot.y, slot.back_x, slot.back_y,
-			      &slot.body, 0, slot.src_owner) != 0)
+			      &slot.body, 0, slot.src_owner, phase) != 0)
 			continue;
 	}
 }
@@ -1881,8 +1942,12 @@ static void worker_tick(struct sim_runtime *rt, uint32_t worker)
 	t0 = mono_ns();
 	drain_local(rt, snap, nsnap, &waited);
 	memset(dirty, 0, sizeof dirty);
+	/* A command closes the leaf that ran it. Idle leaves stay
+	 * published. A full request still closes every present leaf.
+	 */
 	for (i = 0; i < nsnap; i++) {
-		if (rt->leaf[snap[i]].tick_commands > 0 || rt->leaf[snap[i]].world != NULL)
+		if (rt->leaf[snap[i]].tick_commands > 0 ||
+		    (rt->full && rt->leaf[snap[i]].world != NULL))
 			dirty[snap[i]] = 1;
 	}
 	for (i = 0; i < nsnap; i++) {
@@ -2494,6 +2559,57 @@ uint32_t sim_runtime_gen_calls(const struct sim_runtime *rt)
 	if (rt == NULL)
 		return 0;
 	return __atomic_load_n(&rt->gen_calls, __ATOMIC_ACQUIRE);
+}
+
+int sim_test_result_ok(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor)
+{
+	const unsigned char *image;
+	const struct proto_map6_chunk *chunk;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
+	size_t off;
+	size_t need;
+	uint32_t i;
+
+	if (rt == NULL || leaf >= SIM_LEAVES || rt->leaf[leaf].world == NULL)
+		return 0;
+	image = rt->leaf[leaf].world;
+	chunk = (const struct proto_map6_chunk *)image;
+	if (chunk->magic != PROTO_MAP6_MAGIC || chunk->cell_count > PROTO_MAP6_CELL_CAP)
+		return 0;
+	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
+	      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
+	need = off + sizeof *tail + (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map6_pub) +
+	       (size_t)PROTO_MAP6_RESULT_CAP * sizeof(struct proto_map6_result);
+	if (rt->leaf[leaf].image_bytes != 0 && need > rt->leaf[leaf].image_bytes)
+		return 0;
+	tail = (const struct proto_map6_tail *)(image + off);
+	if (tail->result_count > PROTO_MAP6_RESULT_CAP)
+		return 0;
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	for (i = 0; i < tail->result_count; i++) {
+		if (results[i].seq == seq && results[i].actor_id == actor &&
+		    results[i].result_code == (uint16_t)PROTO_RESULT_OK)
+			return 1;
+	}
+	return 0;
+}
+
+int sim_test_leaf_clock(struct sim_runtime *rt, uint32_t leaf, uint64_t *tick)
+{
+	uint64_t gen = 0;
+	uint64_t world = 0;
+
+	if (rt == NULL || leaf >= SIM_LEAVES || tick == NULL || rt->fns.clock == NULL)
+		return -1;
+	if (rt->leaf[leaf].world == NULL)
+		return -1;
+	if (rt->fns.use != NULL)
+		rt->fns.use(rt->leaf[leaf].world);
+	rt->fns.clock(tick, &gen, &world);
+	return 0;
 }
 
 int sim_runtime_clock(struct sim_runtime *rt, uint64_t *tick, uint64_t *gen, uint64_t *world)
