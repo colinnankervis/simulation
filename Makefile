@@ -5,9 +5,12 @@ CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I../protocol -I../rulese
 MYSQL_CFLAGS := $(shell pkg-config --cflags libmariadb)
 MYSQL_LIBS := $(shell pkg-config --libs libmariadb)
 
-.PHONY: all clean
+.PHONY: all test clean
 
 all: build/simulation
+
+test: build/scaffold_test
+	./build/scaffold_test
 
 build:
 	mkdir -p build
@@ -15,8 +18,11 @@ build:
 ../ruleset/build/libruleset6.a:
 	$(MAKE) -C ../ruleset build/libruleset6.a
 
-build/simulation: simulation.c ../ruleset/include/sim_event.h ../ruleset/build/libruleset6.a | build
-	$(CC) $(CFLAGS) $(MYSQL_CFLAGS) -o $@ simulation.c ../ruleset/build/libruleset6.a $(MYSQL_LIBS) -lpthread
+build/simulation: simulation.c scaffold.c scaffold.h ../ruleset/include/sim_event.h ../ruleset/build/libruleset6.a | build
+	$(CC) $(CFLAGS) $(MYSQL_CFLAGS) -o $@ simulation.c scaffold.c ../ruleset/build/libruleset6.a $(MYSQL_LIBS) -lpthread
+
+build/scaffold_test: scaffold_test.c scaffold.c scaffold.h ../ruleset/build/libruleset6.a | build
+	$(CC) $(CFLAGS) -o $@ scaffold_test.c scaffold.c ../ruleset/build/libruleset6.a -lpthread
 
 clean:
 	rm -rf build
