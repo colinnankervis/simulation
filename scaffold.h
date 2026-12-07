@@ -49,6 +49,21 @@ struct sim_fns {
 	int (*locate)(void *state, uint64_t actor, int32_t *x, int32_t *y,
 		      uint64_t *object_id);
 	uint32_t (*actors)(void *state);
+	/* NULL on a phase-machine stub. A cross-leaf cell command is
+	 * consumed and not parked. cell_auth finishes a refusal on the
+	 * source. A drop that passes is removed and not finished.
+	 * cell_apply returns -1 only when that drop was not placed.
+	 */
+	int (*cell_auth)(void *state, const struct proto_action *slot, int in_range,
+			 struct ruleset6_item *item);
+	int (*cell_apply)(void *state, const struct proto_action *slot,
+			  const struct ruleset6_item *item);
+	int (*cell_restore)(void *state, uint64_t actor_id, const struct ruleset6_item *item);
+	void (*cell_deny)(void *state, const struct proto_action *slot);
+	/* NULL on a phase-machine stub. Copies every live object id.
+	 * A short cap returns -1.
+	 */
+	int (*entity_ids)(void *state, uint64_t *ids, uint32_t cap, uint32_t *n);
 };
 
 struct sim_runtime_cfg {
@@ -108,6 +123,13 @@ struct sim_attach_trace {
 	uint32_t worker;
 };
 
+struct sim_cell_trace {
+	uint32_t src;
+	uint32_t dst;
+	uint32_t during_local;
+	uint32_t worker;
+};
+
 static inline uint32_t sim_leaf_lx(uint32_t index)
 {
 	return index % SIM_WIDE;
@@ -159,6 +181,16 @@ void sim_test_set_world(struct sim_runtime *rt, uint32_t leaf, void *world);
 uint32_t sim_test_owner_at_local(const struct sim_runtime *rt, uint32_t leaf);
 uint32_t sim_test_attach_count(const struct sim_runtime *rt);
 int sim_test_attach_at(const struct sim_runtime *rt, uint32_t index, struct sim_attach_trace *out);
+uint32_t sim_test_cell_count(const struct sim_runtime *rt);
+int sim_test_cell_at(const struct sim_runtime *rt, uint32_t index, struct sim_cell_trace *out);
+int sim_test_flags(struct sim_runtime *rt, uint32_t leaf, uint32_t *flags);
+int sim_test_sequence(struct sim_runtime *rt, uint32_t leaf, uint32_t *sequence);
+int sim_test_result_is(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor,
+		       uint16_t code);
+int sim_test_kind_at(struct sim_runtime *rt, uint32_t leaf, uint32_t designation, int32_t x,
+		     int32_t y, uint64_t *object_id);
+int sim_test_carried(struct sim_runtime *rt, uint32_t leaf, uint32_t designation);
+int sim_test_entity_leaf(struct sim_runtime *rt, uint64_t object_id, uint32_t *leaf);
 uint32_t sim_test_worker(void);
 uint32_t sim_test_queue_depth(struct sim_runtime *rt, uint32_t leaf);
 

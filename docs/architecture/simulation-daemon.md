@@ -55,7 +55,8 @@ pause. `on` offers pause and unpause to any player. `gm` offers
 them to a game master. Any other value exits the process. The
 master accepts the key and does not use the value. A worker
 stores the published pause bit in the control region's `paused`
-word. The flush thread does not read that word. Leaf pause is
+word. The flush thread does not read that word. A change in that
+bit closes every present leaf once, on its owner. Leaf pause is
 in the scaffold section below.
 A paused tick still lists and applies kick, destroy, create,
 and modify-terrain for a login with the game-master bit.
@@ -429,11 +430,13 @@ names a leaf the body has already left, and that publish has no
 `PROTO_RESULT_OK` for it, stays a session-local status.
 Communication resubmits that command after the leaf publishes.
 
+Object ids come from one process counter, and the scaffold records which leaf holds each id. Bodies already in a leaf file keep the id they were stored with.
+
 `paused` stays one word. A snapshot already started finishes local,
-arrival, and the tick. At the next boundary a paused worker
-publishes local-complete, takes no new commands, and does not start
-another tick. Bodies already removed still arrive. The balancer
-posts nothing while pause is set.
+arrival, and the tick. A change in the bit closes every present leaf
+once, on its owner. After that publish a paused worker takes no new
+commands and does not start another tick. Bodies already removed
+still arrive. The balancer posts nothing while pause is set.
 
 The balancer runs about once a second. Busy load is local-phase
 time plus time spent waiting on a foreign neighbor, including a
