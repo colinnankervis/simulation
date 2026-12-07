@@ -38,6 +38,13 @@ struct sim_fns {
 	void (*note_enter)(const struct proto_enter *enter);
 	void (*apply_capability)(void *state, const struct proto_action *slot,
 				 const uint8_t *bytes, uint32_t nbytes);
+	/* NULL keeps every capability on the actor leaf. 0 fills a
+	 * harvest or deposit action and records nothing. 1 leaves
+	 * the packet for apply_capability.
+	 */
+	int (*capability_verb)(void *state, const struct proto_action *slot,
+			       const uint8_t *bytes, uint32_t nbytes,
+			       struct proto_action *out);
 	void (*drop_duplicate)(void *state, const struct proto_action *slot);
 	void (*take_scan)(struct proto_scan_text *out);
 	void (*request_full)(void);
@@ -62,6 +69,29 @@ struct sim_fns {
 			  const struct ruleset6_item *item);
 	int (*cell_restore)(void *state, uint64_t actor_id, const struct ruleset6_item *item);
 	void (*cell_deny)(void *state, const struct proto_action *slot);
+	/* NULL on a phase-machine stub. Harvest, deposit, withdraw,
+	 * and pickup. entity_at reads a positioned cell, or the
+	 * holder's cell. entity_auth finishes a refusal. Deposit
+	 * auth removes the item and does not finish. entity_apply
+	 * does not finish. entity_finish records OK on the actor
+	 * leaf. entity_restore returns 1 when a deposit item was
+	 * removed and the actor is elsewhere. entity_reap destroys
+	 * a harvested corpse at quantity 0.
+	 */
+	int (*entity_at)(void *state, uint64_t object_id, int32_t *x, int32_t *y,
+			 uint32_t *kind, uint64_t *holder);
+	int (*entity_auth)(void *state, const struct proto_action *slot, int in_range,
+			   struct ruleset6_item *item);
+	int (*entity_apply)(void *state, const struct proto_action *slot,
+			    struct ruleset6_item *item, int32_t *cell_x, int32_t *cell_y,
+			    int32_t *undo_qty, uint64_t *holder, uint16_t *code);
+	int (*entity_finish)(void *state, const struct proto_action *slot,
+			     const struct ruleset6_item *item);
+	int (*entity_restore)(void *state, const struct proto_action *slot,
+			      const struct ruleset6_item *item, int32_t cell_x, int32_t cell_y,
+			      int32_t undo_qty, uint64_t holder);
+	void (*entity_deny)(void *state, const struct proto_action *slot, uint16_t code);
+	void (*entity_reap)(void *state, const struct proto_action *slot);
 	/* NULL on a phase-machine stub. Copies every live object id.
 	 * A short cap returns -1.
 	 */
@@ -181,6 +211,11 @@ int sim_runtime_clock(struct sim_runtime *rt, uint64_t *tick, uint64_t *gen, uin
 int sim_test_leaf_clock(struct sim_runtime *rt, uint32_t leaf, uint64_t *tick);
 /* 1 when the live leaf image has PROTO_RESULT_OK for seq and actor. */
 int sim_test_result_ok(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor);
+/* 1 when that ok is present. Writes its agent_version. */
+int sim_test_result_agent(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor,
+			  uint64_t *agent);
+/* 1 when a published body has this account. Writes its agent_version. */
+int sim_test_pub_agent(struct sim_runtime *rt, uint32_t leaf, uint64_t account, uint64_t *agent);
 int sim_runtime_find_actor(struct sim_runtime *rt, uint64_t actor, uint32_t *leaf, int32_t *x,
 			   int32_t *y);
 
@@ -199,6 +234,9 @@ int sim_test_result_is(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint
 int sim_test_kind_at(struct sim_runtime *rt, uint32_t leaf, uint32_t designation, int32_t x,
 		     int32_t y, uint64_t *object_id);
 int sim_test_carried(struct sim_runtime *rt, uint32_t leaf, uint32_t designation);
+/* 1 when pack_key's item index exists. kind may be NULL. */
+int sim_test_pack_at(struct sim_runtime *rt, uint32_t leaf, uint64_t pack_key, uint32_t index,
+		     uint64_t *object_id, uint32_t *kind);
 int sim_test_entity_leaf(struct sim_runtime *rt, uint64_t object_id, uint32_t *leaf);
 uint32_t sim_test_worker(void);
 uint32_t sim_test_queue_depth(struct sim_runtime *rt, uint32_t leaf);

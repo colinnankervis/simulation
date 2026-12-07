@@ -2,6 +2,7 @@
  * Leaf 6 is (2,1). Cold start puts every leaf on worker 0.
  * West of leaf 6 is leaf 5. An empty ENTER is admitted on leaf 0.
  * The nine-leaf walk places its body on leaf 6 with coordinates.
+ * Entity route keeps the body on leaf 0 and reaches leaf 12 and leaf 15.
  */
 
 #include "scaffold.h"
@@ -746,6 +747,8 @@ static void ruleset_fns(struct sim_fns *fns)
 	fns->generate = rs->generate;
 	fns->use = ruleset6_use;
 	fns->note_enter = ruleset6_note_enter;
+	fns->apply_capability = ruleset6_apply_capability;
+	fns->capability_verb = ruleset6_capability_verb;
 	fns->detach = ruleset6_detach;
 	fns->attach = ruleset6_attach;
 	fns->set_persist = rs->set_persist;
@@ -755,6 +758,13 @@ static void ruleset_fns(struct sim_fns *fns)
 	fns->cell_apply = ruleset6_cell_apply;
 	fns->cell_restore = ruleset6_cell_restore;
 	fns->cell_deny = ruleset6_cell_deny;
+	fns->entity_at = ruleset6_entity_at;
+	fns->entity_auth = ruleset6_entity_auth;
+	fns->entity_apply = ruleset6_entity_apply;
+	fns->entity_finish = ruleset6_entity_finish;
+	fns->entity_restore = ruleset6_entity_restore;
+	fns->entity_deny = ruleset6_entity_deny;
+	fns->entity_reap = ruleset6_entity_reap;
 	fns->entity_ids = ruleset6_entity_ids;
 	fns->face_actors = ruleset6_face_actors;
 }
@@ -960,6 +970,15 @@ static void test_nine(void)
 	while (now_ms() < deadline && !sim_test_result_ok(rt, 6, 2, 42))
 		usleep(20000);
 	expect(sim_test_result_ok(rt, 6, 2, 42), "west crossing records OK on leaf 6");
+	{
+		uint64_t stamped = 0;
+		uint64_t published = 0;
+
+		expect(sim_test_result_agent(rt, 6, 2, 42, &stamped) == 1 && stamped != 0,
+		       "west crossing stamps a post-step agent version");
+		expect(sim_test_pub_agent(rt, 5, 42, &published) == 1 && published == stamped,
+		       "destination publishes that agent version");
+	}
 	expect(sim_runtime_gen_calls(rt) == 0u, "east-edge window stays on baked leaves");
 	memset(&slot, 0, sizeof slot);
 	slot.actor_id = 42;
@@ -1097,6 +1116,42 @@ static void test_empty(void)
 	expect(leaf_names_empty(dir), "flush=off leaves the leaf directory empty");
 	close(queue_fd);
 	close(scaffold_fd);
+}
+
+static void push_capability(struct sim_runtime *rt, struct proto_control_region *region,
+			    uint32_t leaf, uint64_t seq, const char *afford, uint64_t target,
+			    const char *what)
+{
+	struct proto_action slot;
+	struct proto_control_session *s;
+	char text[512];
+	uint64_t tick = 0;
+	int n;
+
+	if (sim_test_leaf_clock(rt, leaf, &tick) != 0)
+		tick = 0;
+	n = snprintf(text, sizeof text,
+		     "(:capability-request :schema-version 1 :sim-tick %llu :seq 1 "
+		     ":agent-id 42 :world-version 1000000000 :agent-version 1000000000 "
+		     ":expiry %llu :affordance-id %s :arguments (:target %llu) "
+		     ":preconditions () :constraints () :resume-token \"border\" "
+		     ":sketch-id \"sketch\" :cursor \"cursor\")",
+		     (unsigned long long)tick, (unsigned long long)(tick + 64u), afford,
+		     (unsigned long long)target);
+	expect(n > 0 && (size_t)n < sizeof text, what);
+	s = &region->session[0];
+	if (n > 0 && (size_t)n < sizeof text && pthread_mutex_lock(&s->mu) == 0) {
+		memset(&s->capability[0], 0, sizeof s->capability[0]);
+		memcpy(s->capability[0].bytes, text, (size_t)n);
+		s->capability[0].nbytes = (uint32_t)n;
+		pthread_mutex_unlock(&s->mu);
+	}
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 42;
+	slot.seq = seq;
+	slot.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+	slot.reserved1 = 0;
+	expect(sim_test_push(rt, leaf, &slot) == 0, what);
 }
 
 static void push_cmd(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint16_t action,
@@ -1520,6 +1575,547 @@ out:
 		rs->set_persist(0);
 }
 
+static int wait_code(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint16_t code)
+{
+	int64_t deadline = now_ms() + 10000;
+
+	while (now_ms() < deadline && !sim_test_result_is(rt, leaf, seq, 42, code))
+		usleep(20000);
+	return sim_test_result_is(rt, leaf, seq, 42, code);
+}
+
+static int result_present(struct sim_runtime *rt, uint32_t leaf, uint64_t seq)
+{
+	uint16_t code;
+
+	for (code = 0; code <= (uint16_t)PROTO_RESULT_RELEASED; code++) {
+		if (sim_test_result_is(rt, leaf, seq, 42, code))
+			return 1;
+	}
+	return 0;
+}
+
+static void show_result(struct sim_runtime *rt, uint32_t leaf, uint64_t seq)
+{
+	uint16_t code;
+
+	for (code = 0; code <= (uint16_t)PROTO_RESULT_RELEASED; code++) {
+		if (sim_test_result_is(rt, leaf, seq, 42, code))
+			fprintf(stderr, "  result leaf %u seq %llu code %u\n", leaf,
+				(unsigned long long)seq, code);
+	}
+}
+
+static int wait_kind(struct sim_runtime *rt, uint32_t leaf, uint32_t kind, int32_t x, int32_t y,
+		     uint64_t *object_id)
+{
+	int64_t deadline = now_ms() + 10000;
+
+	while (now_ms() < deadline && !sim_test_kind_at(rt, leaf, kind, x, y, object_id))
+		usleep(20000);
+	return sim_test_kind_at(rt, leaf, kind, x, y, object_id);
+}
+
+static int pack_ids(struct sim_runtime *rt, uint32_t leaf, uint64_t key, uint64_t *ids, int cap)
+{
+	int n = 0;
+
+	while (n < cap && sim_test_pack_at(rt, leaf, key, (uint32_t)n, &ids[n], NULL))
+		n++;
+	return n;
+}
+
+static int id_in(const uint64_t *ids, int n, uint64_t id)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		if (ids[i] == id)
+			return 1;
+	}
+	return 0;
+}
+
+static int pack_holds(struct sim_runtime *rt, uint32_t leaf, uint64_t key, uint64_t id)
+{
+	uint64_t ids[8];
+	int n = pack_ids(rt, leaf, key, ids, 8);
+
+	return id_in(ids, n, id);
+}
+
+/* World (0,0) is leaf 0 local (0,0). South across the torus is leaf 12.
+ * Southwest is leaf 15. The body stays on leaf 0.
+ */
+static void test_entity_route(void)
+{
+	struct sim_runtime_cfg cfg;
+	struct sim_runtime *rt = NULL;
+	struct proto_control_region *region;
+	const struct sim_ruleset *rs = sim_ruleset6_export();
+	unsigned char *bytes = NULL;
+	size_t nbytes = 0;
+	char dir[PATH_MAX];
+	char path[PATH_MAX];
+	int queue_fd = -1;
+	int scaffold_fd = -1;
+	int64_t deadline;
+	uint32_t baked[4] = { 0u, 3u, 12u, 15u };
+	uint64_t seq = 1;
+	uint64_t hall = 0;
+	uint64_t meat = 0;
+	uint64_t south = 0;
+	uint64_t deer = 0;
+	uint64_t gained = 0;
+	uint64_t ninth = 0;
+	uint64_t loose = 0;
+	uint64_t far = 0;
+	uint64_t before[8];
+	uint64_t after[8];
+	uint64_t hall_key;
+	int before_n;
+	int after_n;
+	int fill;
+	int n;
+	uint32_t i;
+	const int32_t edge = (int32_t)SIM_SIDE - 1;
+
+	fprintf(stderr, "entity route\n");
+	memset(&cfg, 0, sizeof cfg);
+	if (rs == NULL || rs->set_persist == NULL) {
+		fail("entity route export");
+		return;
+	}
+	rs->set_persist(0);
+	if (make_store(dir, sizeof dir, "sim-entity-route") != 0 || write_scaffold(dir) != 0 ||
+	    plains_store(&bytes, &nbytes) != 0 || open_pair(&queue_fd, &scaffold_fd) != 0) {
+		fail("entity route store");
+		free(bytes);
+		if (queue_fd >= 0)
+			close(queue_fd);
+		if (scaffold_fd >= 0)
+			close(scaffold_fd);
+		return;
+	}
+	for (i = 0; i < 4u; i++) {
+		n = snprintf(path, sizeof path, "%s/leaf/%u.str", dir, baked[i]);
+		if (n < 0 || (size_t)n >= sizeof path || write_all(path, bytes, nbytes) != 0) {
+			fail("entity route leaf file");
+			free(bytes);
+			close(queue_fd);
+			close(scaffold_fd);
+			return;
+		}
+	}
+	free(bytes);
+	bytes = NULL;
+	region = new_region();
+	if (region == NULL) {
+		fail("entity route region");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	region->session[0].enter.reserved0 = (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+	cfg.store_dir = dir;
+	cfg.scaffold_fd = scaffold_fd;
+	cfg.queue_fd = queue_fd;
+	cfg.region = region;
+	cfg.flush_on = 0;
+	cfg.note = note_line;
+	ruleset_fns(&cfg.fns);
+	rt = sim_runtime_open(&cfg);
+	if (rt == NULL) {
+		fail("entity route open");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	if (sim_runtime_start(rt) != 0) {
+		fail("entity route start");
+		goto out;
+	}
+	expect(sim_runtime_present(rt, 0) && sim_runtime_present(rt, 12) &&
+		       sim_runtime_present(rt, 15),
+	       "baked leaves 0, 12, and 15 are present");
+	push_enter(rt, 0);
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !actor_at(rt, 0, 0, 0))
+		usleep(20000);
+	if (!actor_at(rt, 0, 0, 0)) {
+		fail("ENTER lands at leaf 0 local (0,0)");
+		goto out;
+	}
+
+	seq = 2;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 1, 0, RULESET6_KIND_HALL,
+		 "push same-leaf hall");
+	if (!wait_kind(rt, 0, RULESET6_KIND_HALL, 1, 0, &hall) || hall == 0) {
+		fail("same-leaf hall is leaf 0 local (1,0)");
+		goto out;
+	}
+	seq = 3;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 0, 1, RULESET6_KIND_MEAT,
+		 "push same-leaf meat");
+	if (!wait_kind(rt, 0, RULESET6_KIND_MEAT, 0, 1, &meat) || meat == 0) {
+		fail("same-leaf meat is leaf 0 local (0,1)");
+		goto out;
+	}
+	seq = 4;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, meat, "push same-leaf pickup");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("same-leaf pickup records OK");
+		goto out;
+	}
+	expect(pack_holds(rt, 0, 42, meat), "same-leaf pickup puts the meat in the player pack");
+	expect(!sim_test_kind_at(rt, 0, RULESET6_KIND_MEAT, 0, 1, NULL),
+	       "same-leaf pickup clears the ground");
+	seq = 5;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, meat, "push same-leaf deposit");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("same-leaf deposit records OK");
+		goto out;
+	}
+	hall_key = proto_cargo_container_key(hall);
+	expect(!pack_holds(rt, 0, 42, meat), "same-leaf deposit takes the meat from the player");
+	expect(pack_holds(rt, 0, hall_key, meat), "same-leaf deposit puts the meat in the hall");
+	seq = 6;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0, meat, "push same-leaf withdraw");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("same-leaf withdraw records OK");
+		goto out;
+	}
+	expect(pack_holds(rt, 0, 42, meat), "same-leaf withdraw returns the meat");
+	expect(!pack_holds(rt, 0, hall_key, meat), "same-leaf withdraw empties the hall");
+	seq = 7;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DESTROY, 1, 0, 0, "push destroy local hall");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("destroy local hall records OK");
+		goto out;
+	}
+	expect(!sim_test_kind_at(rt, 0, RULESET6_KIND_HALL, 1, 0, NULL), "local hall is gone");
+	expect(pack_holds(rt, 0, 42, meat), "destroy leaves the carried meat");
+
+	seq = 8;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 0, -1, RULESET6_KIND_HALL,
+		 "push south hall");
+	if (!wait_kind(rt, 12, RULESET6_KIND_HALL, 0, edge, &south) || south == 0) {
+		fail("south hall is leaf 12 local (0,199)");
+		goto out;
+	}
+	expect(sim_test_result_is(rt, 12, seq, 42, (uint16_t)PROTO_RESULT_OK),
+	       "south hall create records on leaf 12");
+	expect(!result_present(rt, 0, seq), "south hall create does not record on leaf 0");
+	seq = 9;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 1, -1, RULESET6_KIND_DEER,
+		 "push south deer");
+	if (!wait_kind(rt, 12, RULESET6_KIND_DEER, 1, edge, &deer) || deer == 0) {
+		fail("deer is leaf 12 local (1,199)");
+		goto out;
+	}
+	seq = 10;
+	before_n = pack_ids(rt, 0, 42, before, 8);
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_HARVEST, 0, 0, deer, "push harvest");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("harvest records OK on leaf 0");
+		goto out;
+	}
+	expect(!result_present(rt, 12, seq), "harvest does not record on leaf 12");
+	expect(sim_test_kind_at(rt, 12, RULESET6_KIND_DEER, 1, edge, NULL),
+	       "harvest leaves the deer");
+	after_n = pack_ids(rt, 0, 42, after, 8);
+	gained = 0;
+	for (n = 0; n < after_n; n++) {
+		if (!id_in(before, before_n, after[n]))
+			gained = after[n];
+	}
+	if (gained == 0 || !pack_holds(rt, 0, 42, meat)) {
+		fail("harvest adds a meat beside the carried one");
+		goto out;
+	}
+	seq = 11;
+	hall_key = proto_cargo_container_key(south);
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, gained, "push south deposit");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("south deposit records OK on leaf 0");
+		goto out;
+	}
+	expect(!result_present(rt, 12, seq), "south deposit does not record on leaf 12");
+	expect(!pack_holds(rt, 0, 42, gained), "south deposit takes the meat from the player");
+	expect(pack_holds(rt, 12, hall_key, gained), "south deposit puts the meat in the hall");
+	expect(pack_holds(rt, 0, 42, meat), "south deposit leaves the other meat");
+	expect(actor_at(rt, 0, 0, 0), "south deposit leaves the body on leaf 0");
+	seq = 12;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_WITHDRAW, 0, 0, gained, "push south withdraw");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("south withdraw records OK on leaf 0");
+		goto out;
+	}
+	expect(!result_present(rt, 12, seq), "south withdraw does not record on leaf 12");
+	expect(pack_holds(rt, 0, 42, gained), "south withdraw returns the meat");
+	expect(!pack_holds(rt, 12, hall_key, gained), "south withdraw empties the hall");
+
+	seq = 13;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, meat, "push deposit carried meat");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("deposit of the first meat records OK");
+		goto out;
+	}
+	seq = 14;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, gained,
+		 "push deposit harvested meat");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("deposit of the harvested meat records OK");
+		goto out;
+	}
+	expect(pack_holds(rt, 12, hall_key, meat) && pack_holds(rt, 12, hall_key, gained),
+	       "the hall holds both meats");
+	expect(!pack_holds(rt, 0, 42, meat) && !pack_holds(rt, 0, 42, gained),
+	       "the player pack is empty");
+	for (fill = 0; fill < 6; fill++) {
+		uint64_t id = 0;
+
+		seq++;
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 0, 1, RULESET6_KIND_MEAT,
+			 "push fill meat");
+		if (!wait_kind(rt, 0, RULESET6_KIND_MEAT, 0, 1, &id) || id == 0) {
+			fail("fill meat is created");
+			goto out;
+		}
+		seq++;
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, id, "push fill pickup");
+		if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK) ||
+		    !pack_holds(rt, 0, 42, id)) {
+			show_result(rt, 0, seq);
+			fail("fill pickup puts the meat in the player pack");
+			goto out;
+		}
+		seq++;
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, id, "push fill deposit");
+		if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK) ||
+		    pack_holds(rt, 0, 42, id) || !pack_holds(rt, 12, hall_key, id)) {
+			show_result(rt, 0, seq);
+			fail("fill deposit puts the meat in the south hall");
+			goto out;
+		}
+	}
+	expect(pack_ids(rt, 12, hall_key, after, 8) == 8, "the south hall holds eight meats");
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 0, 1, RULESET6_KIND_MEAT,
+		 "push ninth meat");
+	if (!wait_kind(rt, 0, RULESET6_KIND_MEAT, 0, 1, &ninth) || ninth == 0) {
+		fail("ninth meat is created");
+		goto out;
+	}
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, ninth, "push ninth pickup");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK) || !pack_holds(rt, 0, 42, ninth)) {
+		show_result(rt, 0, seq);
+		fail("ninth pickup puts the meat in the player pack");
+		goto out;
+	}
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, ninth, "push ninth deposit");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_FULL)) {
+		show_result(rt, 0, seq);
+		fail("ninth deposit records FULL on leaf 0");
+		goto out;
+	}
+	expect(!result_present(rt, 12, seq), "full deposit does not record on leaf 12");
+	expect(pack_holds(rt, 0, 42, ninth), "full deposit restores the meat to the player");
+	expect(!pack_holds(rt, 12, hall_key, ninth), "full deposit leaves the hall at eight");
+	expect(pack_ids(rt, 12, hall_key, after, 8) == 8, "the south hall still holds eight");
+
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, -1, -1, RULESET6_KIND_MEAT,
+		 "push corner meat");
+	if (!wait_kind(rt, 15, RULESET6_KIND_MEAT, edge, edge, &loose) || loose == 0) {
+		fail("corner meat is leaf 15 local (199,199)");
+		goto out;
+	}
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, loose, "push corner pickup");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("corner pickup records OK on leaf 0");
+		goto out;
+	}
+	expect(!result_present(rt, 15, seq), "corner pickup does not record on leaf 15");
+	expect(pack_holds(rt, 0, 42, loose), "corner pickup puts the meat in the player pack");
+	expect(!sim_test_kind_at(rt, 15, RULESET6_KIND_MEAT, edge, edge, NULL),
+	       "corner pickup clears leaf 15");
+	expect(actor_at(rt, 0, 0, 0), "corner pickup leaves the body on leaf 0");
+
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 0, -2, RULESET6_KIND_DEER,
+		 "push far deer");
+	if (!wait_kind(rt, 12, RULESET6_KIND_DEER, 0, edge - 1, &far) || far == 0) {
+		fail("far deer is leaf 12 local (0,198)");
+		goto out;
+	}
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_HARVEST, 0, 0, far, "push far harvest");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_NOT_AFFORDED)) {
+		show_result(rt, 0, seq);
+		fail("far harvest is not afforded");
+		goto out;
+	}
+	expect(!result_present(rt, 12, seq), "far harvest does not record on leaf 12");
+	expect(sim_test_kind_at(rt, 12, RULESET6_KIND_DEER, 0, edge - 1, NULL),
+	       "far harvest leaves the deer");
+	expect(pack_holds(rt, 0, 42, ninth) && pack_holds(rt, 0, 42, loose),
+	       "far harvest leaves the player pack");
+
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 1, 0, RULESET6_KIND_HALL,
+		 "push second local hall");
+	if (!wait_kind(rt, 0, RULESET6_KIND_HALL, 1, 0, &hall) || hall == 0) {
+		fail("second local hall is leaf 0 local (1,0)");
+		goto out;
+	}
+	seq++;
+	before_n = pack_ids(rt, 0, 42, before, 8);
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, ninth, "push two-hall deposit");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_NOT_AFFORDED)) {
+		show_result(rt, 0, seq);
+		fail("two halls make deposit not afforded");
+		goto out;
+	}
+	expect(!result_present(rt, 12, seq), "two-hall deposit does not record on leaf 12");
+	after_n = pack_ids(rt, 0, 42, after, 8);
+	expect(after_n == before_n && id_in(after, after_n, ninth) && id_in(after, after_n, loose),
+	       "two-hall deposit leaves the player pack");
+	expect(!pack_holds(rt, 12, hall_key, ninth), "two-hall deposit does not fill the south hall");
+
+	expect(sim_test_request_release(rt, 12, 1) == 0, "release leaf 12 onto worker 1");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && sim_runtime_owner(rt, 12) != 1u)
+		usleep(20000);
+	if (sim_runtime_owner(rt, 12) != 1u) {
+		fail("leaf 12 is worker 1 before the foreign harvest");
+		goto out;
+	}
+	seq++;
+	before_n = pack_ids(rt, 0, 42, before, 8);
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_HARVEST, 0, 0, deer, "push foreign harvest");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("foreign harvest records OK on leaf 0");
+		goto out;
+	}
+	expect(!result_present(rt, 12, seq), "foreign harvest does not record on leaf 12");
+	expect(sim_test_kind_at(rt, 12, RULESET6_KIND_DEER, 1, edge, NULL),
+	       "foreign harvest leaves the deer");
+	after_n = pack_ids(rt, 0, 42, after, 8);
+	gained = 0;
+	for (n = 0; n < after_n; n++) {
+		if (!id_in(before, before_n, after[n]))
+			gained = after[n];
+	}
+	if (gained == 0) {
+		fail("foreign harvest adds a meat");
+		goto out;
+	}
+	expect(actor_at(rt, 0, 0, 0), "foreign harvest leaves the body on leaf 0");
+
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DESTROY, 1, 0, 0,
+		 "push destroy second local hall");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("destroy second local hall records OK");
+		goto out;
+	}
+	seq++;
+	before_n = pack_ids(rt, 0, 42, before, 8);
+	push_capability(rt, region, 0, seq, "deposit", gained, "push capability deposit");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_FULL)) {
+		show_result(rt, 0, seq);
+		fail("capability deposit of a full hall records FULL");
+		goto out;
+	}
+	expect(!sim_test_result_is(rt, 0, seq, 42, (uint16_t)PROTO_RESULT_NOT_AFFORDED),
+	       "capability deposit is not also refused");
+	expect(!result_present(rt, 12, seq), "capability deposit does not record on leaf 12");
+	after_n = pack_ids(rt, 0, 42, after, 8);
+	expect(after_n == before_n && id_in(after, after_n, gained),
+	       "full capability deposit restores the meat");
+	expect(!pack_holds(rt, 12, hall_key, gained),
+	       "full capability deposit leaves the south hall");
+
+	seq++;
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 0, 1, RULESET6_KIND_DEER,
+		 "push local deer");
+	if (!wait_kind(rt, 0, RULESET6_KIND_DEER, 0, 1, &hall) || hall == 0) {
+		fail("local deer is leaf 0 local (0,1)");
+		goto out;
+	}
+	seq++;
+	before_n = pack_ids(rt, 0, 42, before, 8);
+	push_capability(rt, region, 0, seq, "harvest", hall, "push same-leaf capability harvest");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("same-leaf capability harvest records OK");
+		goto out;
+	}
+	expect(!sim_test_result_is(rt, 0, seq, 42, (uint16_t)PROTO_RESULT_NO_TARGET),
+	       "same-leaf capability harvest is not no_target");
+	expect(sim_test_kind_at(rt, 0, RULESET6_KIND_DEER, 0, 1, NULL),
+	       "same-leaf capability harvest leaves the deer");
+	after_n = pack_ids(rt, 0, 42, after, 8);
+	gained = 0;
+	for (n = 0; n < after_n; n++) {
+		if (!id_in(before, before_n, after[n]))
+			gained = after[n];
+	}
+	if (gained == 0 || after_n != before_n + 1) {
+		fail("same-leaf capability harvest adds one meat");
+		goto out;
+	}
+
+	seq++;
+	before_n = pack_ids(rt, 0, 42, before, 8);
+	push_capability(rt, region, 0, seq, "harvest", deer, "push capability harvest");
+	if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+		show_result(rt, 0, seq);
+		fail("capability harvest records OK on leaf 0");
+		goto out;
+	}
+	expect(!sim_test_result_is(rt, 0, seq, 42, (uint16_t)PROTO_RESULT_NO_TARGET),
+	       "capability harvest is not no_target");
+	expect(!result_present(rt, 12, seq), "capability harvest does not record on leaf 12");
+	expect(sim_test_kind_at(rt, 12, RULESET6_KIND_DEER, 1, edge, NULL),
+	       "capability harvest leaves the deer");
+	after_n = pack_ids(rt, 0, 42, after, 8);
+	gained = 0;
+	for (n = 0; n < after_n; n++) {
+		if (!id_in(before, before_n, after[n]))
+			gained = after[n];
+	}
+	if (gained == 0 || after_n != before_n + 1) {
+		fail("capability harvest adds one meat");
+		goto out;
+	}
+	expect(actor_at(rt, 0, 0, 0), "capability harvest leaves the body on leaf 0");
+out:
+	if (rt != NULL)
+		sim_runtime_shutdown(rt);
+	if (queue_fd >= 0)
+		close(queue_fd);
+	if (scaffold_fd >= 0)
+		close(scaffold_fd);
+	rs->set_persist(0);
+}
+
 int main(void)
 {
 	test_geometry();
@@ -1543,6 +2139,7 @@ int main(void)
 	test_empty();
 	test_spawn_suggestion();
 	test_pause_route();
+	test_entity_route();
 	if (g_fail != 0) {
 		fprintf(stderr, "scaffold_test %d failed\n", g_fail);
 		return 1;

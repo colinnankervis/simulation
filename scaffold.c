@@ -22,7 +22,8 @@
 enum { DIR_N = 0, DIR_E = 1, DIR_S = 2, DIR_W = 3 };
 enum { GEN_IDLE = 0, GEN_QUEUED = 1, GEN_BUSY = 2, GEN_READY = 3 };
 enum { CROSS_EMPTY = 0, CROSS_HELD = 1, CROSS_READY = 2 };
-enum { CROSS_BODY = 0, CROSS_CELL = 1, CROSS_RESTORE = 2 };
+enum { CROSS_BODY = 0, CROSS_CELL = 1, CROSS_RESTORE = 2, CROSS_ENTITY = 3 };
+enum { ENT_APPLY = 1, ENT_FINISH = 2, ENT_UNDO = 3, ENT_FAIL = 4, ENT_REAP = 5 };
 
 #define SIM_CROSS_CAP 64
 #define SIM_ATTACH_CAP 32
@@ -54,6 +55,10 @@ struct cross_slot {
 	struct ruleset6_body body;
 	struct proto_action action;
 	struct ruleset6_item item;
+	int ent_step;
+	uint16_t result_code;
+	int32_t undo_qty;
+	uint64_t holder;
 };
 
 #define SIM_LEAF_ENTITIES 1024u
@@ -1646,18 +1651,25 @@ static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t
 		     int32_t back_x, int32_t back_y, const struct ruleset6_body *body, int during_local,
 		     uint32_t src_owner, uint32_t src_phase)
 {
+	struct ruleset6_body land;
 	int dir;
 	int ok;
 
+	if (body == NULL)
+		return -1;
 	if (!rt->leaf[dst].present) {
 		post_generate(rt, dst);
-		if (wait_present(rt, dst, NULL) != 0)
+		if (wait_present(rt, dst, NULL) != 0) {
+			ruleset6_cross_clear(rt->leaf[src].world);
 			return -1;
+		}
 	}
 	log_attach(rt, src, dst, during_local, src_phase);
+	land = *body;
+	land.agent_version = ruleset6_cross_post(body);
 	if (rt->fns.use != NULL)
 		rt->fns.use(rt->leaf[dst].world);
-	ok = rt->fns.attach(rt->leaf[dst].world, body, x, y);
+	ok = rt->fns.attach(rt->leaf[dst].world, &land, x, y);
 	if (ok != 0) {
 		say(rt, "attach failed");
 		if (rt->leaf[src].world != NULL && rt->fns.attach != NULL) {
@@ -1668,6 +1680,7 @@ static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t
 				close_leaf(rt, src);
 			}
 		}
+		ruleset6_cross_clear(rt->leaf[src].world);
 		return -1;
 	}
 	dir = arrival_dir(src, dst);
@@ -1991,6 +2004,640 @@ static int route_cell(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 	return 1;
 }
 
+static int entity_command(uint16_t action)
+{
+	return action == (uint16_t)PROTO_ACTION_HARVEST ||
+	       action == (uint16_t)PROTO_ACTION_DEPOSIT ||
+	       action == (uint16_t)PROTO_ACTION_WITHDRAW ||
+	       action == (uint16_t)PROTO_ACTION_PICKUP;
+}
+
+static int map_span(const struct sim_runtime *rt, int32_t *side, int32_t *world)
+{
+	const struct proto_scaffold_mem_hdr *hdr = rt->base;
+
+	if (hdr == NULL || hdr->side == 0 || hdr->leaves_wide == 0)
+		return -1;
+	*side = (int32_t)hdr->side;
+	*world = (int32_t)hdr->side * (int32_t)hdr->leaves_wide;
+	if (*world <= 0)
+		return -1;
+	return 0;
+}
+
+static int32_t chebyshev_world(int32_t ax, int32_t ay, int32_t bx, int32_t by, int32_t world)
+{
+	int32_t dx = torus_span(ax, bx, world);
+	int32_t dy = torus_span(ay, by, world);
+
+	return dx > dy ? dx : dy;
+}
+
+static int neighborhood(const struct sim_runtime *rt, int32_t ax, int32_t ay, uint32_t *out,
+			int cap)
+{
+	int n = 0;
+	int dx;
+	int dy;
+
+	for (dy = -1; dy <= 1; dy++) {
+		for (dx = -1; dx <= 1; dx++) {
+			uint32_t leaf;
+			int32_t lx;
+			int32_t ly;
+			int i;
+
+			if (split_world(rt, ax + dx, ay + dy, &leaf, &lx, &ly, NULL) != 0)
+				continue;
+			for (i = 0; i < n; i++) {
+				if (out[i] == leaf)
+					break;
+			}
+			if (i < n || n >= cap)
+				continue;
+			out[n++] = leaf;
+		}
+	}
+	return n;
+}
+
+static int copy_objects(struct sim_runtime *rt, uint32_t leaf, struct proto_map_object *objs,
+			uint32_t *nobj)
+{
+	uint32_t attempt;
+
+	if (rt->base == NULL || rt->dir == NULL || leaf >= SIM_LEAVES)
+		return -1;
+	for (attempt = 0; attempt < 8u; attempt++) {
+		struct proto_scaffold_leaf *dir = &rt->dir[leaf];
+		uint32_t seq = __atomic_load_n(&dir->sequence, __ATOMIC_ACQUIRE);
+		uint32_t front;
+		const struct proto_map6_chunk *chunk;
+		const struct proto_map_object *src;
+		uint32_t n;
+		size_t off;
+
+		if ((seq & 1u) != 0)
+			continue;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&dir->present, __ATOMIC_ACQUIRE) != 1u)
+			return -1;
+		front = dir->front;
+		if (front >= PROTO_SCAFFOLD_COPIES)
+			continue;
+		chunk = proto_scaffold_image(rt->base, leaf, front);
+		if (chunk->magic != PROTO_MAP6_MAGIC || chunk->cell_count > PROTO_MAP6_CELL_CAP)
+			return -1;
+		n = chunk->object_count;
+		if (n > PROTO_MAP6_OBJECT_CAP)
+			n = PROTO_MAP6_OBJECT_CAP;
+		off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell);
+		if (off + (size_t)PROTO_MAP6_OBJECT_CAP * sizeof *objs > rt->stride)
+			return -1;
+		src = (const struct proto_map_object *)((const unsigned char *)chunk + off);
+		if (n != 0)
+			memcpy(objs, src, (size_t)n * sizeof *objs);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&dir->sequence, __ATOMIC_ACQUIRE) == seq) {
+			*nobj = n;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static uint64_t pack_body(uint64_t account_id)
+{
+	if ((account_id & (uint64_t)PROTO_CARGO_CONTAINER_BIT) != 0)
+		return account_id & ~(uint64_t)PROTO_CARGO_CONTAINER_BIT;
+	if (account_id >= PROTO_UNIT_ACTOR_BASE)
+		return account_id - PROTO_UNIT_ACTOR_BASE;
+	if (account_id == 0)
+		return 0;
+	return PROTO_PLAYER_OBJECT_BASE + account_id;
+}
+
+/* Local cell of a positioned id, or of the container that holds it.
+ * A foreign leaf is read from the published image.
+ */
+static int pin_id(struct sim_runtime *rt, uint32_t leaf, uint64_t object_id, int32_t *x,
+		  int32_t *y)
+{
+	struct proto_map_object objs[PROTO_MAP6_OBJECT_CAP];
+	struct proto_map6_cargos *cargos = NULL;
+	uint32_t nobj = 0;
+	uint32_t i;
+	uint32_t attempt;
+	int found = 0;
+
+	if (leaf_owner(rt, leaf) == tls_worker && rt->leaf[leaf].world != NULL &&
+	    rt->fns.entity_at != NULL) {
+		uint32_t kind = 0;
+		uint64_t holder = 0;
+
+		if (rt->fns.use != NULL)
+			rt->fns.use(rt->leaf[leaf].world);
+		if (rt->fns.entity_at(rt->leaf[leaf].world, object_id, x, y, &kind, &holder) != 0)
+			return -1;
+		return 0;
+	}
+	if (copy_objects(rt, leaf, objs, &nobj) != 0)
+		return -1;
+	for (i = 0; i < nobj; i++) {
+		if (objs[i].object_id != object_id)
+			continue;
+		*x = objs[i].x;
+		*y = objs[i].y;
+		return 0;
+	}
+	cargos = malloc(sizeof *cargos);
+	if (cargos == NULL)
+		return -1;
+	for (attempt = 0; attempt < 8u && !found; attempt++) {
+		struct proto_scaffold_leaf *dir = &rt->dir[leaf];
+		uint32_t seq = __atomic_load_n(&dir->sequence, __ATOMIC_ACQUIRE);
+		uint32_t front;
+		const struct proto_map6_chunk *chunk;
+		const unsigned char *image;
+		size_t off;
+
+		if ((seq & 1u) != 0 || rt->base == NULL)
+			continue;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		front = dir->front;
+		if (front >= PROTO_SCAFFOLD_COPIES)
+			continue;
+		chunk = proto_scaffold_image(rt->base, leaf, front);
+		if (chunk->magic != PROTO_MAP6_MAGIC || chunk->cell_count > PROTO_MAP6_CELL_CAP)
+			break;
+		off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
+		      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object) +
+		      sizeof(struct proto_map6_tail) +
+		      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map6_pub) +
+		      (size_t)PROTO_MAP6_RESULT_CAP * sizeof(struct proto_map6_result);
+		if (off + sizeof *cargos > rt->stride)
+			break;
+		image = (const unsigned char *)chunk;
+		memcpy(cargos, image + off, sizeof *cargos);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&dir->sequence, __ATOMIC_ACQUIRE) != seq)
+			continue;
+		found = 1;
+	}
+	if (!found || cargos->pack_count > PROTO_MAP6_CARGO_PACKS) {
+		free(cargos);
+		return -1;
+	}
+	for (i = 0; i < cargos->pack_count; i++) {
+		uint32_t k;
+		uint32_t b;
+		uint32_t count = cargos->packs[i].count;
+		uint64_t body;
+
+		if (count > PROTO_MAP6_CARGO_CAP)
+			count = PROTO_MAP6_CARGO_CAP;
+		for (k = 0; k < count; k++) {
+			if (cargos->packs[i].items[k].object_id != object_id)
+				continue;
+			body = pack_body(cargos->packs[i].account_id);
+			for (b = 0; b < nobj; b++) {
+				if (objs[b].object_id != body)
+					continue;
+				*x = objs[b].x;
+				*y = objs[b].y;
+				free(cargos);
+				return 0;
+			}
+			free(cargos);
+			return -1;
+		}
+	}
+	free(cargos);
+	return -1;
+}
+
+struct one_box {
+	uint64_t id;
+	uint32_t leaf;
+};
+
+static void keep_box(struct one_box *box, int *n, uint64_t id, uint32_t leaf)
+{
+	if (*n == 0) {
+		box->id = id;
+		box->leaf = leaf;
+	}
+	if (*n < 2)
+		(*n)++;
+}
+
+static void scan_live_containers(struct sim_runtime *rt, uint32_t leaf, int32_t side, int32_t world,
+				 int32_t ax, int32_t ay, struct one_box *box, int *n)
+{
+	uint64_t ids[SIM_LEAF_ENTITIES];
+	uint32_t count = 0;
+	uint32_t i;
+
+	if (rt->fns.entity_ids == NULL || rt->fns.entity_at == NULL || rt->leaf[leaf].world == NULL)
+		return;
+	if (rt->fns.entity_ids(rt->leaf[leaf].world, ids, SIM_LEAF_ENTITIES, &count) != 0)
+		return;
+	for (i = 0; i < count && *n < 2; i++) {
+		int32_t x = 0;
+		int32_t y = 0;
+		uint32_t kind = 0;
+		uint64_t holder = 0;
+		int32_t tx;
+		int32_t ty;
+
+		if (rt->fns.entity_at(rt->leaf[leaf].world, ids[i], &x, &y, &kind, &holder) != 0)
+			continue;
+		if (holder != 0)
+			continue;
+		if (kind != RULESET6_KIND_HALL && kind != RULESET6_KIND_BAG)
+			continue;
+		tx = (int32_t)sim_leaf_lx(leaf) * side + x;
+		ty = (int32_t)sim_leaf_ly(leaf) * side + y;
+		if (chebyshev_world(ax, ay, tx, ty, world) > 1)
+			continue;
+		keep_box(box, n, ids[i], leaf);
+	}
+}
+
+static void scan_published_containers(struct sim_runtime *rt, uint32_t leaf, int32_t side,
+				      int32_t world, int32_t ax, int32_t ay, struct one_box *box,
+				      int *n)
+{
+	struct proto_map_object objs[PROTO_MAP6_OBJECT_CAP];
+	uint32_t nobj = 0;
+	uint32_t i;
+
+	if (copy_objects(rt, leaf, objs, &nobj) != 0)
+		return;
+	for (i = 0; i < nobj && *n < 2; i++) {
+		int32_t tx;
+		int32_t ty;
+
+		if ((objs[i].flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		if (objs[i].designation_id != RULESET6_KIND_HALL &&
+		    objs[i].designation_id != RULESET6_KIND_BAG)
+			continue;
+		tx = (int32_t)sim_leaf_lx(leaf) * side + objs[i].x;
+		ty = (int32_t)sim_leaf_ly(leaf) * side + objs[i].y;
+		if (chebyshev_world(ax, ay, tx, ty, world) > 1)
+			continue;
+		keep_box(box, n, objs[i].object_id, leaf);
+	}
+}
+
+static int entity_home(struct sim_runtime *rt, uint64_t object_id, uint32_t *leaf)
+{
+	uint32_t rows;
+	uint32_t i;
+	uint32_t found = SIM_LEAVES;
+
+	if (object_id == 0 || leaf == NULL)
+		return -1;
+	rows = SIM_LEAVES * SIM_LEAF_ENTITIES;
+	pthread_mutex_lock(&rt->entity_mu);
+	for (i = 0; i < rows; i++) {
+		if (rt->entity[i].id != object_id)
+			continue;
+		found = rt->entity[i].leaf;
+		break;
+	}
+	pthread_mutex_unlock(&rt->entity_mu);
+	if (found >= SIM_LEAVES)
+		return -1;
+	*leaf = found;
+	return 0;
+}
+
+static int consumed(struct sim_runtime *rt, uint32_t leaf)
+{
+	rt->leaf[leaf].tick_commands++;
+	refresh_entities(rt, leaf);
+	return 1;
+}
+
+static void deny_on(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *action,
+		    uint16_t code, int close_now)
+{
+	void *world = rt->leaf[leaf].world;
+
+	if (world == NULL || action == NULL || rt->fns.entity_deny == NULL)
+		return;
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	rt->fns.entity_deny(world, action, code);
+	if (close_now)
+		close_leaf(rt, leaf);
+	refresh_entities(rt, leaf);
+}
+
+static void restore_deposit(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *action,
+			    const struct ruleset6_item *item)
+{
+	void *world;
+
+	if (action == NULL || action->action_id != (uint16_t)PROTO_ACTION_DEPOSIT)
+		return;
+	if (item == NULL || item->object_id == 0 || rt->fns.entity_restore == NULL)
+		return;
+	world = rt->leaf[leaf].world;
+	if (world == NULL)
+		return;
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	rt->fns.entity_restore(world, action, item, 0, 0, -1, 0);
+}
+
+static int post_entity(struct sim_runtime *rt, int step, uint32_t src, uint32_t dst,
+		       const struct proto_action *action, const struct ruleset6_item *item,
+		       int32_t cell_x, int32_t cell_y, int32_t undo_qty, uint64_t holder,
+		       uint16_t code)
+{
+	uint32_t i;
+
+	pthread_mutex_lock(&rt->mu);
+	for (i = 0; i < SIM_CROSS_CAP; i++) {
+		if (rt->cross[i].state != CROSS_EMPTY)
+			continue;
+		memset(&rt->cross[i], 0, sizeof rt->cross[i]);
+		rt->cross[i].state = step == ENT_APPLY ? CROSS_HELD : CROSS_READY;
+		rt->cross[i].kind = CROSS_ENTITY;
+		rt->cross[i].ent_step = step;
+		rt->cross[i].session = -1;
+		rt->cross[i].src = src;
+		rt->cross[i].dst = dst;
+		rt->cross[i].x = cell_x;
+		rt->cross[i].y = cell_y;
+		rt->cross[i].undo_qty = undo_qty;
+		rt->cross[i].holder = holder;
+		rt->cross[i].result_code = code;
+		rt->cross[i].src_owner = leaf_owner(rt, src);
+		if (action != NULL)
+			rt->cross[i].action = *action;
+		if (item != NULL)
+			rt->cross[i].item = *item;
+		pthread_mutex_unlock(&rt->mu);
+		if (step != ENT_APPLY) {
+			uint32_t exec = (step == ENT_FINISH || step == ENT_FAIL) ? src : dst;
+
+			wake_worker(rt, leaf_owner(rt, exec));
+		}
+		return 0;
+	}
+	pthread_mutex_unlock(&rt->mu);
+	say(rt, "crossing table full");
+	return -1;
+}
+
+static int apply_on_dest(struct sim_runtime *rt, uint32_t dst, const struct proto_action *action,
+			 struct ruleset6_item *item, int32_t *cell_x, int32_t *cell_y,
+			 int32_t *undo_qty, uint64_t *holder, uint16_t *code)
+{
+	void *world;
+	int rc;
+
+	if (rt->fns.entity_apply == NULL)
+		return -1;
+	if (!rt->leaf[dst].present) {
+		post_generate(rt, dst);
+		if (wait_present(rt, dst, NULL) != 0)
+			return -1;
+	}
+	world = rt->leaf[dst].world;
+	if (world == NULL)
+		return -1;
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	rc = rt->fns.entity_apply(world, action, item, cell_x, cell_y, undo_qty, holder, code);
+	refresh_entities(rt, dst);
+	return rc;
+}
+
+static void reap_dest(struct sim_runtime *rt, uint32_t dst, const struct proto_action *action)
+{
+	void *world = rt->leaf[dst].world;
+
+	if (world == NULL || rt->fns.entity_reap == NULL)
+		return;
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	rt->fns.entity_reap(world, action);
+	close_leaf(rt, dst);
+	refresh_entities(rt, dst);
+}
+
+static void undo_dest(struct sim_runtime *rt, uint32_t dst, const struct proto_action *action,
+		      const struct ruleset6_item *item, int32_t cell_x, int32_t cell_y,
+		      int32_t undo_qty, uint64_t holder)
+{
+	void *world = rt->leaf[dst].world;
+
+	if (world == NULL || rt->fns.entity_restore == NULL)
+		return;
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	rt->fns.entity_restore(world, action, item, cell_x, cell_y, undo_qty, holder);
+	close_leaf(rt, dst);
+	refresh_entities(rt, dst);
+}
+
+static void do_entity(struct sim_runtime *rt, const struct cross_slot *slot)
+{
+	struct ruleset6_item item;
+	uint64_t holder;
+	int32_t cell_x;
+	int32_t cell_y;
+	int32_t undo_qty;
+	uint16_t code;
+	void *world;
+	int rc;
+
+	item = slot->item;
+	holder = slot->holder;
+	cell_x = slot->x;
+	cell_y = slot->y;
+	undo_qty = slot->undo_qty;
+	code = slot->result_code;
+	if (slot->ent_step == ENT_APPLY) {
+		code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
+		rc = apply_on_dest(rt, slot->dst, &slot->action, &item, &cell_x, &cell_y,
+				   &undo_qty, &holder, &code);
+		if (rc != 0) {
+			if (code == (uint16_t)PROTO_RESULT_OK)
+				code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
+			if (post_entity(rt, ENT_FAIL, slot->src, slot->dst, &slot->action, &item,
+					cell_x, cell_y, undo_qty, holder, code) != 0)
+				say(rt, "entity refusal dropped");
+			return;
+		}
+		if (post_entity(rt, ENT_FINISH, slot->src, slot->dst, &slot->action, &item, cell_x,
+				cell_y, undo_qty, holder, (uint16_t)PROTO_RESULT_OK) != 0) {
+			undo_dest(rt, slot->dst, &slot->action, &item, cell_x, cell_y, undo_qty,
+				  holder);
+			post_entity(rt, ENT_FAIL, slot->src, slot->dst, &slot->action, &item,
+				    cell_x, cell_y, undo_qty, holder,
+				    (uint16_t)PROTO_RESULT_FULL);
+		}
+		return;
+	}
+	if (slot->ent_step == ENT_FINISH) {
+		world = rt->leaf[slot->src].world;
+		if (world == NULL || rt->fns.entity_finish == NULL) {
+			post_entity(rt, ENT_UNDO, slot->src, slot->dst, &slot->action, &item,
+				    cell_x, cell_y, undo_qty, holder,
+				    (uint16_t)PROTO_RESULT_FULL);
+			return;
+		}
+		if (rt->fns.use != NULL)
+			rt->fns.use(world);
+		if (rt->fns.entity_finish(world, &slot->action, &item) != 0) {
+			post_entity(rt, ENT_UNDO, slot->src, slot->dst, &slot->action, &item,
+				    cell_x, cell_y, undo_qty, holder,
+				    (uint16_t)PROTO_RESULT_FULL);
+			return;
+		}
+		refresh_entities(rt, slot->src);
+		close_leaf(rt, slot->src);
+		post_entity(rt, ENT_REAP, slot->src, slot->dst, &slot->action, &item, cell_x,
+			    cell_y, undo_qty, holder, (uint16_t)PROTO_RESULT_OK);
+		return;
+	}
+	if (slot->ent_step == ENT_UNDO) {
+		undo_dest(rt, slot->dst, &slot->action, &item, cell_x, cell_y, undo_qty, holder);
+		post_entity(rt, ENT_FAIL, slot->src, slot->dst, &slot->action, &item, cell_x,
+			    cell_y, undo_qty, holder, (uint16_t)PROTO_RESULT_FULL);
+		return;
+	}
+	if (slot->ent_step == ENT_FAIL) {
+		restore_deposit(rt, slot->src, &slot->action, &item);
+		deny_on(rt, slot->src, &slot->action, code != 0 ? code :
+							       (uint16_t)PROTO_RESULT_NOT_AFFORDED,
+			1);
+		return;
+	}
+	if (slot->ent_step == ENT_REAP)
+		reap_dest(rt, slot->dst, &slot->action);
+}
+
+/* 1 when this command was consumed. Same-leaf harvest, withdraw,
+ * pickup, and a single same-leaf container fall through to apply.
+ * Deposit counts positioned halls and bags on the torus neighborhood.
+ * Two containers, including one on each leaf, are not afforded.
+ */
+static int route_entity(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot,
+			int32_t body_x, int32_t body_y)
+{
+	int32_t side = 0;
+	int32_t world = 0;
+	int32_t ax;
+	int32_t ay;
+	uint32_t dst = leaf;
+	uint64_t holder = 0;
+	struct ruleset6_item item;
+	struct one_box box;
+	int boxes = 0;
+	int32_t cell_x = 0;
+	int32_t cell_y = 0;
+	int32_t undo_qty = -1;
+	uint16_t code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
+	void *source;
+	int rc;
+
+	if (!entity_command(slot->action_id))
+		return 0;
+	if (rt->fns.entity_at == NULL || rt->fns.entity_auth == NULL ||
+	    rt->fns.entity_apply == NULL || rt->fns.entity_finish == NULL ||
+	    rt->fns.entity_restore == NULL || rt->fns.entity_deny == NULL)
+		return 0;
+	if (map_span(rt, &side, &world) != 0)
+		return 0;
+	ax = (int32_t)sim_leaf_lx(leaf) * side + body_x;
+	ay = (int32_t)sim_leaf_ly(leaf) * side + body_y;
+	if (slot->action_id == (uint16_t)PROTO_ACTION_DEPOSIT) {
+		uint32_t near[4];
+		int nnear;
+		int i;
+
+		nnear = neighborhood(rt, ax, ay, near, 4);
+		for (i = 0; i < nnear && boxes < 2; i++) {
+			if (!rt->leaf[near[i]].present || rt->leaf[near[i]].world == NULL)
+				continue;
+			if (leaf_owner(rt, near[i]) == leaf_owner(rt, leaf))
+				scan_live_containers(rt, near[i], side, world, ax, ay, &box,
+						     &boxes);
+			else
+				scan_published_containers(rt, near[i], side, world, ax, ay, &box,
+							  &boxes);
+		}
+		if (boxes == 0)
+			return 0;
+		if (boxes != 1) {
+			deny_on(rt, leaf, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+			return consumed(rt, leaf);
+		}
+		if (box.leaf == leaf)
+			return 0;
+		dst = box.leaf;
+		holder = box.id;
+	} else {
+		int32_t lx = 0;
+		int32_t ly = 0;
+		int32_t tx;
+		int32_t ty;
+
+		if (entity_home(rt, slot->target_id, &dst) != 0 || dst == leaf)
+			return 0;
+		if (pin_id(rt, dst, slot->target_id, &lx, &ly) != 0) {
+			deny_on(rt, leaf, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+			return consumed(rt, leaf);
+		}
+		tx = (int32_t)sim_leaf_lx(dst) * side + lx;
+		ty = (int32_t)sim_leaf_ly(dst) * side + ly;
+		if (chebyshev_world(ax, ay, tx, ty, world) > 1) {
+			deny_on(rt, leaf, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+			return consumed(rt, leaf);
+		}
+	}
+	memset(&item, 0, sizeof item);
+	source = rt->leaf[leaf].world;
+	if (source == NULL)
+		return 0;
+	if (rt->fns.use != NULL)
+		rt->fns.use(source);
+	if (rt->fns.entity_auth(source, slot, 1, &item) != 0)
+		return consumed(rt, leaf);
+	if (leaf_owner(rt, dst) != leaf_owner(rt, leaf)) {
+		if (post_entity(rt, ENT_APPLY, leaf, dst, slot, &item, 0, 0, -1, holder, 0) != 0) {
+			restore_deposit(rt, leaf, slot, &item);
+			deny_on(rt, leaf, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+		}
+		return consumed(rt, leaf);
+	}
+	rc = apply_on_dest(rt, dst, slot, &item, &cell_x, &cell_y, &undo_qty, &holder, &code);
+	if (rc != 0) {
+		if (code == (uint16_t)PROTO_RESULT_OK)
+			code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
+		restore_deposit(rt, leaf, slot, &item);
+		deny_on(rt, leaf, slot, code, 0);
+		return consumed(rt, leaf);
+	}
+	if (rt->fns.use != NULL)
+		rt->fns.use(source);
+	if (rt->fns.entity_finish(source, slot, &item) != 0) {
+		undo_dest(rt, dst, slot, &item, cell_x, cell_y, undo_qty, holder);
+		restore_deposit(rt, leaf, slot, &item);
+		deny_on(rt, leaf, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		return consumed(rt, leaf);
+	}
+	reap_dest(rt, dst, slot);
+	return consumed(rt, leaf);
+}
+
 /* The player object id is recorded when the body is planted and
  * moved when that body changes leaves. A missing row means this
  * account has no body. A leaf that is not installed is ignored.
@@ -2133,6 +2780,7 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 				rt->fns.attach(world, &body, x, y);
 				refresh_entities(rt, leaf);
 				close_leaf(rt, leaf);
+				ruleset6_cross_clear(world);
 			} else if (rt->fns.note_crossed != NULL) {
 				/* The wave-end close publishes this OK. A close
 				 * here would publish again with an empty list.
@@ -2144,6 +2792,8 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 	}
 	if (route_cell(rt, leaf, slot, session, x, y, &acted, &slot))
 		return;
+	if (route_entity(rt, leaf, slot, x, y))
+		return;
 	if (slot->action_id == (uint16_t)PROTO_ACTION_CAPABILITY && session >= 0 &&
 	    slot->reserved1 < PROTO_ACTOR_CAP) {
 		struct proto_control_session *s = &rt->region->session[session];
@@ -2153,6 +2803,17 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 			have_cap = cap.nbytes > 0;
 			pthread_mutex_unlock(&s->mu);
 		}
+	}
+	/* Harvest and deposit in a capability use the same route as
+	 * the raw verb. A same-leaf target falls through and the
+	 * local apply records it. Move and a refusal stay local.
+	 */
+	if (have_cap && rt->fns.capability_verb != NULL) {
+		struct proto_action verb;
+
+		if (rt->fns.capability_verb(world, slot, cap.bytes, cap.nbytes, &verb) == 0 &&
+		    route_entity(rt, leaf, &verb, x, y))
+			return;
 	}
 	if (rt->fns.use != NULL)
 		rt->fns.use(world);
@@ -2300,15 +2961,25 @@ static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t n
 
 		pthread_mutex_lock(&rt->mu);
 		for (c = 0; c < SIM_CROSS_CAP; c++) {
+			uint32_t want;
+
+			mine = 0;
 			if (rt->cross[c].state != CROSS_READY)
 				continue;
+			want = rt->cross[c].dst;
+			if (rt->cross[c].kind == CROSS_ENTITY &&
+			    (rt->cross[c].ent_step == ENT_FINISH ||
+			     rt->cross[c].ent_step == ENT_FAIL))
+				want = rt->cross[c].src;
 			for (i = 0; i < nsnap; i++) {
-				if (snap[i] == rt->cross[c].dst)
+				if (snap[i] == want)
 					mine = 1;
 			}
 			if (!mine)
 				continue;
-			if (rt->cross[c].kind == CROSS_RESTORE) {
+			if (rt->cross[c].kind == CROSS_RESTORE ||
+			    (rt->cross[c].kind == CROSS_ENTITY &&
+			     rt->cross[c].ent_step != ENT_APPLY)) {
 				slot = rt->cross[c];
 				rt->cross[c].state = CROSS_EMPTY;
 				found = 1;
@@ -2351,6 +3022,8 @@ static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t n
 			do_restore(rt, &slot);
 		else if (slot.kind == CROSS_CELL)
 			do_cell(rt, &slot, waited);
+		else if (slot.kind == CROSS_ENTITY)
+			do_entity(rt, &slot);
 		else if (do_attach(rt, slot.src, slot.dst, slot.x, slot.y, slot.back_x, slot.back_y,
 				   &slot.body, 0, slot.src_owner, phase) != 0)
 			continue;
@@ -3229,6 +3902,79 @@ int sim_test_result_ok(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint
 	return 0;
 }
 
+int sim_test_result_agent(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor,
+			  uint64_t *agent)
+{
+	const unsigned char *image;
+	const struct proto_map6_chunk *chunk;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
+	size_t off;
+	size_t need;
+	uint32_t i;
+
+	if (rt == NULL || agent == NULL || leaf >= SIM_LEAVES || rt->leaf[leaf].world == NULL)
+		return 0;
+	image = rt->leaf[leaf].world;
+	chunk = (const struct proto_map6_chunk *)image;
+	if (chunk->magic != PROTO_MAP6_MAGIC || chunk->cell_count > PROTO_MAP6_CELL_CAP)
+		return 0;
+	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
+	      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
+	need = off + sizeof *tail + (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map6_pub) +
+	       (size_t)PROTO_MAP6_RESULT_CAP * sizeof(struct proto_map6_result);
+	if (rt->leaf[leaf].image_bytes != 0 && need > rt->leaf[leaf].image_bytes)
+		return 0;
+	tail = (const struct proto_map6_tail *)(image + off);
+	if (tail->result_count > PROTO_MAP6_RESULT_CAP)
+		return 0;
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	for (i = 0; i < tail->result_count; i++) {
+		if (results[i].seq == seq && results[i].actor_id == actor &&
+		    results[i].result_code == (uint16_t)PROTO_RESULT_OK) {
+			*agent = results[i].agent_version;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int sim_test_pub_agent(struct sim_runtime *rt, uint32_t leaf, uint64_t account, uint64_t *agent)
+{
+	const unsigned char *image;
+	const struct proto_map6_chunk *chunk;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	size_t off;
+	size_t need;
+	uint32_t i;
+
+	if (rt == NULL || agent == NULL || leaf >= SIM_LEAVES || rt->leaf[leaf].world == NULL)
+		return 0;
+	image = rt->leaf[leaf].world;
+	chunk = (const struct proto_map6_chunk *)image;
+	if (chunk->magic != PROTO_MAP6_MAGIC || chunk->cell_count > PROTO_MAP6_CELL_CAP)
+		return 0;
+	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
+	      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
+	need = off + sizeof *tail + (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map6_pub);
+	if (rt->leaf[leaf].image_bytes != 0 && need > rt->leaf[leaf].image_bytes)
+		return 0;
+	tail = (const struct proto_map6_tail *)(image + off);
+	if (tail->pub_count > PROTO_MAP6_OBJECT_CAP)
+		return 0;
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	for (i = 0; i < tail->pub_count; i++) {
+		if (pubs[i].account_id != account)
+			continue;
+		*agent = pubs[i].agent_version;
+		return 1;
+	}
+	return 0;
+}
+
 int sim_test_leaf_clock(struct sim_runtime *rt, uint32_t leaf, uint64_t *tick)
 {
 	uint64_t gen = 0;
@@ -3467,7 +4213,6 @@ int sim_test_carried(struct sim_runtime *rt, uint32_t leaf, uint32_t designation
 	const struct proto_map6_tail *tail;
 	const struct proto_map6_pub *pubs;
 	const struct proto_map6_result *results;
-	const struct proto_map6_affords *affords;
 	const struct proto_map6_cargos *cargos;
 	size_t off;
 	size_t need;
@@ -3488,14 +4233,13 @@ int sim_test_carried(struct sim_runtime *rt, uint32_t leaf, uint32_t designation
 	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
 	      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
 	need = off + sizeof *tail + (size_t)PROTO_MAP6_OBJECT_CAP * sizeof *pubs +
-	       (size_t)PROTO_MAP6_RESULT_CAP * sizeof *results + sizeof *affords + sizeof *cargos;
+	       (size_t)PROTO_MAP6_RESULT_CAP * sizeof *results + sizeof *cargos;
 	if (rt->leaf[leaf].image_bytes != 0 && need > rt->leaf[leaf].image_bytes)
 		return 0;
 	tail = (const struct proto_map6_tail *)(image + off);
 	pubs = (const struct proto_map6_pub *)(tail + 1);
 	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
-	affords = (const struct proto_map6_affords *)(results + PROTO_MAP6_RESULT_CAP);
-	cargos = (const struct proto_map6_cargos *)(affords + 1);
+	cargos = (const struct proto_map6_cargos *)(results + PROTO_MAP6_RESULT_CAP);
 	packs = cargos->pack_count;
 	if (packs > PROTO_MAP6_CARGO_PACKS)
 		return 0;
@@ -3509,6 +4253,51 @@ int sim_test_carried(struct sim_runtime *rt, uint32_t leaf, uint32_t designation
 			if (cargos->packs[i].items[k].designation_id == designation)
 				return 1;
 		}
+	}
+	return 0;
+}
+
+int sim_test_pack_at(struct sim_runtime *rt, uint32_t leaf, uint64_t pack_key, uint32_t index,
+		     uint64_t *object_id, uint32_t *kind)
+{
+	const struct proto_map6_chunk *chunk = live_chunk(rt, leaf);
+	const unsigned char *image;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
+	const struct proto_map6_cargos *cargos;
+	size_t off;
+	size_t need;
+	uint32_t i;
+
+	if (chunk == NULL || object_id == NULL)
+		return 0;
+	image = (const unsigned char *)chunk;
+	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
+	      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
+	need = off + sizeof *tail + (size_t)PROTO_MAP6_OBJECT_CAP * sizeof *pubs +
+	       (size_t)PROTO_MAP6_RESULT_CAP * sizeof *results + sizeof *cargos;
+	if (rt->leaf[leaf].image_bytes != 0 && need > rt->leaf[leaf].image_bytes)
+		return 0;
+	tail = (const struct proto_map6_tail *)(image + off);
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	cargos = (const struct proto_map6_cargos *)(results + PROTO_MAP6_RESULT_CAP);
+	if (cargos->pack_count > PROTO_MAP6_CARGO_PACKS)
+		return 0;
+	for (i = 0; i < cargos->pack_count; i++) {
+		uint32_t count = cargos->packs[i].count;
+
+		if (cargos->packs[i].account_id != pack_key)
+			continue;
+		if (count > PROTO_MAP6_CARGO_CAP)
+			count = PROTO_MAP6_CARGO_CAP;
+		if (index >= count)
+			return 0;
+		*object_id = cargos->packs[i].items[index].object_id;
+		if (kind != NULL)
+			*kind = cargos->packs[i].items[index].designation_id;
+		return 1;
 	}
 	return 0;
 }
