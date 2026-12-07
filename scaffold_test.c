@@ -1,6 +1,7 @@
 /* Decide, phase, and store tests. No MySQL. Stores stay under /tmp.
  * Leaf 6 is (2,1). Cold start puts every leaf on worker 0.
- * West of leaf 6 is leaf 5. An empty ENTER is admitted on leaf 6.
+ * West of leaf 6 is leaf 5. An empty ENTER is admitted on leaf 0.
+ * The nine-leaf walk places its body on leaf 6 with coordinates.
  */
 
 #include "scaffold.h"
@@ -912,6 +913,19 @@ static void test_nine(void)
 		fail("nine open");
 		return;
 	}
+	{
+		char placed[16];
+		int pn;
+
+		pn = snprintf(placed, sizeof placed, "x:0 y:0");
+		if (pn < 0 || (size_t)pn >= sizeof placed) {
+			fail("nine spawn text");
+			sim_runtime_shutdown(rt);
+			return;
+		}
+		region->session[0].enter.spawn_len = (uint16_t)pn;
+		memcpy(region->session[0].enter.spawn, placed, (size_t)pn);
+	}
 	expect(sim_runtime_gen_calls(rt) == 0u, "nine startup does not generate");
 	for (i = 0; i < 9u; i++)
 		expect(sim_runtime_present(rt, baked[i]) == 1u, "baked leaf is present");
@@ -923,12 +937,12 @@ static void test_nine(void)
 		return;
 	}
 	expect(sim_runtime_gen_calls(rt) == 0u, "nine start still has no generate");
-	push_enter(rt, 0);
+	push_enter(rt, 6);
 	deadline = now_ms() + 10000;
 	while (now_ms() < deadline && !actor_at(rt, 6, 0, 0))
 		usleep(20000);
 	if (!actor_at(rt, 6, 0, 0)) {
-		fail("empty ENTER lands at leaf 6 local (0,0), world (400,200)");
+		fail("placed ENTER lands at leaf 6 local (0,0)");
 		fprintf(stderr, "  gen_calls=%u\n", sim_runtime_gen_calls(rt));
 	}
 	expect(sim_runtime_gen_calls(rt) == 0u, "login on baked leaves does not generate");
@@ -1010,8 +1024,8 @@ static void test_nine(void)
 
 static int window_present(struct sim_runtime *rt)
 {
-	return sim_runtime_present(rt, 6) && sim_runtime_present(rt, 5) &&
-	       sim_runtime_present(rt, 2) && sim_runtime_present(rt, 1);
+	return sim_runtime_present(rt, 0) && sim_runtime_present(rt, 3) &&
+	       sim_runtime_present(rt, 12) && sim_runtime_present(rt, 15);
 }
 
 static void test_empty(void)
@@ -1024,7 +1038,7 @@ static void test_empty(void)
 	int scaffold_fd = -1;
 	int64_t deadline;
 	uint32_t i;
-	uint32_t keep[4] = { 1u, 2u, 5u, 6u };
+	uint32_t keep[4] = { 0u, 3u, 12u, 15u };
 	int keep_leaf;
 
 	fprintf(stderr, "empty\n");
@@ -1062,10 +1076,10 @@ static void test_empty(void)
 	expect(sim_runtime_gen_calls(rt) == 0u, "empty start still has no generate");
 	push_enter(rt, 0);
 	deadline = now_ms() + 60000;
-	while (now_ms() < deadline && (!actor_at(rt, 6, 0, 0) || !window_present(rt)))
+	while (now_ms() < deadline && (!actor_at(rt, 0, 0, 0) || !window_present(rt)))
 		usleep(20000);
-	if (!actor_at(rt, 6, 0, 0))
-		fail("empty ENTER generates leaf 6 at local (0,0)");
+	if (!actor_at(rt, 0, 0, 0))
+		fail("empty ENTER generates leaf 0 at local (0,0), world (0,0)");
 	expect(window_present(rt), "ENTER posts the spawn window, including the diagonal");
 	expect(sim_runtime_gen_calls(rt) >= 4u, "generate ran for the spawn leaf and its window");
 	for (i = 0; i < SIM_LEAVES; i++) {

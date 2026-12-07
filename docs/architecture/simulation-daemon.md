@@ -243,7 +243,7 @@ ids that have a target, in registration order.
 ENTER creates the player on the first enterable cell of the leaf
 the command was admitted on, designation 30, name `player`, and
 stores the account component, including an empty inventory. An
-ENTER with spawn length 0 is admitted on leaf 6. The worker copies
+ENTER with spawn length 0 is admitted on leaf 0. The worker copies
 `session.enter` under the session mutex when the dequeued slot is
 ENTER, passes it to `ruleset6_note_enter`, applies the slot, and
 then clears that copy. A spawn length of 0 uses the first enterable
@@ -485,13 +485,13 @@ buffer is not ready waits, then admits. Borders are the facing 10
 preview bytes, wrapped modulo 4. This process does not link
 `map_creator`.
 
-An ENTER with no coordinates is admitted on leaf 6 (`SIM_SPAWN_LEAF`),
-which is leaf (2,1). The ruleset's first walkable scan runs inside
+An ENTER with no coordinates is admitted on leaf 0 (`SIM_SPAWN_LEAF`),
+which is leaf (0,0). The ruleset's first walkable scan runs inside
 that leaf. On the plains fixture the body stands at local (0,0),
-world (400, 200). A stored body stays on its cell. An ENTER that
+world (0, 0). A stored body stays on its cell. An ENTER that
 carries coordinates uses those coordinates. The first ENTER on an
-empty leaf directory generates leaf 6. The body stands at local
-(0, 0), so the window also posts west 5, south 2, and southwest 1.
+empty leaf directory generates leaf 0. The body stands at local
+(0, 0), so the window also posts west 3, south 12, and southwest 15.
 
 `sim_decide` is pure. `scaffold_test` covers decide, the phase
 machine on real workers, a nine-file store, and an empty leaf
