@@ -1458,6 +1458,11 @@ static int push_slot(struct sim_runtime *rt, uint32_t leaf, const struct proto_a
 	return 0;
 }
 
+/* A player matches enter.actor_id. A unit matches an actor id
+ * communication recorded on this session. session_id is the latest
+ * unit mind. slot[0..PROTO_ACTOR_CAP) holds each living unit mind.
+ * Those slots are not commands, and write_index stays 0.
+ */
 static int find_session(struct sim_runtime *rt, uint64_t actor)
 {
 	uint32_t i;
@@ -1467,6 +1472,7 @@ static int find_session(struct sim_runtime *rt, uint64_t actor)
 	for (i = 0; i < PROTO_CONTROL_REGION_SESSION_CAP; i++) {
 		struct proto_control_session *session = &rt->region->session[i];
 		int match = 0;
+		uint32_t k;
 
 		if (pthread_mutex_lock(&session->mu) != 0)
 			continue;
@@ -1474,6 +1480,10 @@ static int find_session(struct sim_runtime *rt, uint64_t actor)
 			match = 1;
 		if (session->queue.session_id != 0 && session->queue.session_id == actor)
 			match = 1;
+		for (k = 0; !match && k < PROTO_ACTOR_CAP; k++) {
+			if (session->queue.slot[k].actor_id == actor)
+				match = 1;
+		}
 		pthread_mutex_unlock(&session->mu);
 		if (match)
 			return (int)i;
