@@ -1,6 +1,6 @@
 /* Simulation half of the pair. The master posix_spawns this program.
  * It maps the control memfd, the queue slab on fd 9, and the scaffold
- * on fd 16. --map is the store directory. Three workers drain the
+ * on fd 16. --map is the store directory. Sixteen workers drain the
  * leaf queues. generate returns a buffer and does not write a file.
  * The flush thread is the only writer of leaf/<index>.str, and only
  * when flush=on. flush=off queues nothing. Shutdown writes the
@@ -1212,6 +1212,7 @@ static void fill_fns(struct sim_fns *fns)
 	fns->cell_restore = ruleset6_cell_restore;
 	fns->cell_deny = ruleset6_cell_deny;
 	fns->entity_ids = ruleset6_entity_ids;
+	fns->face_actors = ruleset6_face_actors;
 }
 
 int main(int argc, char **argv)

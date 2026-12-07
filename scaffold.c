@@ -116,6 +116,8 @@ struct sim_runtime {
 	uint32_t sum_actors[SIM_LEAVES];
 	uint32_t sum_arrivals[SIM_LEAVES];
 	uint32_t sum_edge[SIM_LEAVES][4];
+	uint32_t sum_face[SIM_LEAVES][4];
+	uint8_t hold[SIM_LEAVES];
 	unsigned char *flush_buf[SIM_LEAVES];
 	size_t flush_n[SIM_LEAVES];
 	int flush_pending[SIM_LEAVES];
@@ -319,54 +321,499 @@ static uint32_t mask_weight(const struct sim_decide_in *in, const uint8_t *mask)
 	return w;
 }
 
-static uint32_t worker_weight(const struct sim_decide_in *in, const uint32_t *owner, uint32_t w)
+static uint32_t uf_find(uint32_t *parent, uint32_t x)
 {
-	uint32_t i;
-	uint32_t sum = 0;
-
-	for (i = 0; i < SIM_LEAVES; i++) {
-		if (owner[i] == w)
-			sum += leaf_weight(&in->leaf[i]);
+	while (parent[x] != x) {
+		parent[x] = parent[parent[x]];
+		x = parent[x];
 	}
-	return sum;
+	return x;
+}
+
+static void uf_unite(uint32_t *parent, uint32_t a, uint32_t b)
+{
+	a = uf_find(parent, a);
+	b = uf_find(parent, b);
+	if (a == b)
+		return;
+	if (a < b)
+		parent[b] = a;
+	else
+		parent[a] = b;
+}
+
+static uint32_t sat_add(uint32_t a, uint32_t b)
+{
+	if (a > UINT32_MAX - b)
+		return UINT32_MAX;
+	return a + b;
+}
+
+static uint32_t face_price(const struct sim_decide_in *in, uint32_t leaf, int dir)
+{
+	uint32_t nb = step_leaf(leaf, dir);
+	int opp = (dir + 2) & 3;
+	uint32_t cross;
+	uint32_t rims;
+
+	cross = sat_add(in->leaf[leaf].edge[dir], in->leaf[nb].edge[opp]);
+	rims = sat_add(in->leaf[leaf].face[dir], in->leaf[nb].face[opp]);
+	return sat_add(cross, rims);
+}
+
+static uint32_t face_rims(const struct sim_decide_in *in, uint32_t leaf, int dir)
+{
+	uint32_t nb = step_leaf(leaf, dir);
+	int opp = (dir + 2) & 3;
+
+	return sat_add(in->leaf[leaf].face[dir], in->leaf[nb].face[opp]);
+}
+
+/* An expensive face, or anyone standing on it, keeps the two leaves together. */
+static int face_joins(const struct sim_decide_in *in, uint32_t leaf, int dir)
+{
+	return face_price(in, leaf, dir) >= 2u || face_rims(in, leaf, dir) > 0u;
 }
 
 static int frozen_leaf(const struct sim_decide_in *in, const uint8_t *moved, uint32_t leaf)
 {
-	return in->released[leaf] || in->release_waiting[leaf] || moved[leaf];
+	return in->released[leaf] || in->release_waiting[leaf] || in->hold[leaf] > 0 || moved[leaf];
 }
 
-static int any_edge_count(const struct sim_decide_in *in)
+static int owns_worker(const uint32_t *owner, uint32_t worker)
 {
 	uint32_t i;
-	int d;
 
 	for (i = 0; i < SIM_LEAVES; i++) {
-		for (d = 0; d < 4; d++) {
-			if (in->leaf[i].edge[d] != 0)
-				return 1;
-		}
+		if (owner[i] == worker)
+			return 1;
 	}
 	return 0;
 }
 
-static uint32_t edge_score(const struct sim_decide_in *in, uint32_t leaf, int dir, int use_edge)
+static int branch_count(const uint8_t *done, const uint32_t *lab, uint32_t leaf, uint32_t seed)
 {
-	uint32_t nb = step_leaf(leaf, dir);
+	uint32_t members[4];
+	uint32_t i;
+	int n = 0;
 
-	if (use_edge)
-		return in->leaf[leaf].edge[dir] + in->leaf[nb].edge[(dir + 2) & 3];
-	return in->leaf[leaf].arrivals + in->leaf[nb].arrivals;
+	branch_members(sim_branch_of(leaf), members);
+	for (i = 0; i < 4u; i++) {
+		uint32_t m = members[i];
+
+		if (done[m] && lab[m] == seed)
+			n++;
+	}
+	return n;
 }
 
-static void apply_mask(uint32_t *owner, const uint8_t *mask, uint32_t to)
+static void color_targets(const struct sim_decide_in *in, const uint32_t *owner, uint32_t *target)
 {
+	uint32_t weight[SIM_LEAVES];
+	uint8_t heavy[SIM_LEAVES];
+	uint32_t crowd[SIM_LEAVES];
+	uint32_t seed_at[SIM_LEAVES];
+	uint32_t seed_w[SIM_LEAVES];
+	uint32_t dist[SIM_LEAVES];
+	uint32_t lab[SIM_LEAVES];
+	uint8_t done[SIM_LEAVES];
+	uint32_t comp[SIM_LEAVES];
 	uint32_t i;
+	int any_seed = 0;
+	int busy = 0;
+	uint32_t ncomp;
 
 	for (i = 0; i < SIM_LEAVES; i++) {
-		if (mask[i])
-			owner[i] = to;
+		weight[i] = leaf_weight(&in->leaf[i]);
+		heavy[i] = weight[i] >= 2u;
+		crowd[i] = i;
+		target[i] = 0;
 	}
+	for (i = 0; i < SIM_LEAVES; i++) {
+		int d;
+
+		if (!heavy[i])
+			continue;
+		for (d = DIR_N; d <= DIR_E; d++) {
+			uint32_t nb = step_leaf(i, d);
+
+			if (heavy[nb] && face_joins(in, i, d))
+				uf_unite(crowd, i, nb);
+		}
+	}
+	for (i = 0; i < SIM_LEAVES; i++) {
+		seed_at[i] = SIM_LEAVES;
+		seed_w[i] = 0;
+	}
+	for (i = 0; i < SIM_LEAVES; i++) {
+		uint32_t root;
+
+		if (!heavy[i])
+			continue;
+		root = uf_find(crowd, i);
+		if (seed_at[root] == SIM_LEAVES || weight[i] > seed_w[root] ||
+		    (weight[i] == seed_w[root] && i < seed_at[root])) {
+			seed_at[root] = i;
+			seed_w[root] = weight[i];
+		}
+	}
+	for (i = 0; i < SIM_LEAVES; i++) {
+		dist[i] = UINT32_MAX;
+		lab[i] = SIM_LEAVES;
+		done[i] = 0;
+		if (heavy[i] && seed_at[uf_find(crowd, i)] == i) {
+			dist[i] = 0;
+			lab[i] = i;
+			any_seed = 1;
+		}
+	}
+	if (any_seed) {
+		for (;;) {
+			uint32_t u = SIM_LEAVES;
+			int d;
+
+			for (i = 0; i < SIM_LEAVES; i++) {
+				if (done[i] || dist[i] == UINT32_MAX)
+					continue;
+				if (u == SIM_LEAVES || dist[i] < dist[u] || (dist[i] == dist[u] && i < u))
+					u = i;
+			}
+			if (u == SIM_LEAVES)
+				break;
+			done[u] = 1;
+			for (d = 0; d < 4; d++) {
+				uint32_t v = step_leaf(u, d);
+				uint32_t step;
+				uint32_t nd;
+				uint32_t ns;
+				uint32_t os;
+
+				if (done[v])
+					continue;
+				step = sat_add(face_price(in, u, d), 1u);
+				if (dist[u] > UINT32_MAX - step)
+					nd = UINT32_MAX;
+				else
+					nd = dist[u] + step;
+				if (nd > dist[v])
+					continue;
+				ns = lab[u];
+				os = lab[v];
+				if (nd < dist[v] || os == SIM_LEAVES) {
+					dist[v] = nd;
+					lab[v] = ns;
+					continue;
+				}
+				if (ns == os)
+					continue;
+				{
+					int cn = branch_count(done, lab, v, ns);
+					int co = branch_count(done, lab, v, os);
+
+					if (cn > co || (cn == co && ns < os)) {
+						dist[v] = nd;
+						lab[v] = ns;
+					}
+				}
+			}
+		}
+	}
+	for (i = 0; i < SIM_LEAVES; i++)
+		comp[i] = i;
+	if (any_seed) {
+		for (i = 0; i < SIM_LEAVES; i++) {
+			int d;
+
+			if (lab[i] != SIM_LEAVES)
+				uf_unite(comp, i, lab[i]);
+			for (d = DIR_N; d <= DIR_E; d++) {
+				uint32_t nb = step_leaf(i, d);
+				uint32_t price = face_price(in, i, d);
+
+				if (face_joins(in, i, d))
+					uf_unite(comp, i, nb);
+				else if (price == 1u && face_rims(in, i, d) == 0u && owner[i] == owner[nb])
+					uf_unite(comp, i, nb);
+			}
+		}
+	}
+	if (any_seed) {
+		int guard;
+
+		for (guard = 0; guard < (int)SIM_LEAVES; guard++) {
+			uint32_t empty_root = SIM_LEAVES;
+			uint32_t best_p = UINT32_MAX;
+			uint32_t best_nb = SIM_LEAVES;
+			uint32_t best_j = SIM_LEAVES;
+			uint32_t j;
+
+			for (i = 0; i < SIM_LEAVES; i++) {
+				uint32_t root = uf_find(comp, i);
+				uint32_t k;
+				int has = 0;
+
+				for (k = 0; k < SIM_LEAVES; k++) {
+					if (uf_find(comp, k) == root && heavy[k])
+						has = 1;
+				}
+				if (!has) {
+					empty_root = root;
+					break;
+				}
+			}
+			if (empty_root == SIM_LEAVES)
+				break;
+			for (j = 0; j < SIM_LEAVES; j++) {
+				int d;
+
+				if (uf_find(comp, j) != empty_root)
+					continue;
+				for (d = 0; d < 4; d++) {
+					uint32_t nb = step_leaf(j, d);
+					uint32_t price;
+
+					if (uf_find(comp, nb) == empty_root)
+						continue;
+					price = face_price(in, j, d);
+					if (price < best_p || (price == best_p && nb < best_nb) ||
+					    (price == best_p && nb == best_nb && j < best_j)) {
+						best_p = price;
+						best_nb = nb;
+						best_j = j;
+					}
+				}
+			}
+			if (best_nb == SIM_LEAVES)
+				break;
+			uf_unite(comp, best_j, best_nb);
+		}
+	}
+	ncomp = 0;
+	{
+		uint8_t seen[SIM_LEAVES];
+
+		memset(seen, 0, sizeof seen);
+		for (i = 0; i < SIM_LEAVES; i++) {
+			uint32_t root = uf_find(comp, i);
+
+			if (!seen[root]) {
+				seen[root] = 1;
+				ncomp++;
+			}
+			if (owner[i] < SIM_WORKERS && worker_busy(&in->worker[owner[i]]) >= SIM_MS)
+				busy = 1;
+		}
+	}
+	if (!any_seed || ncomp <= 1u || !busy) {
+		for (i = 0; i < SIM_LEAVES; i++)
+			target[i] = 0;
+		return;
+	}
+	{
+		uint8_t root_used[SIM_LEAVES];
+		uint8_t worker_used[SIM_WORKERS];
+		uint32_t root_worker[SIM_LEAVES];
+		uint32_t free_w = 0;
+
+		memset(root_used, 0, sizeof root_used);
+		memset(worker_used, 0, sizeof worker_used);
+		for (i = 0; i < SIM_LEAVES; i++)
+			root_worker[i] = SIM_WORKERS;
+		for (;;) {
+			uint32_t best_r = SIM_LEAVES;
+			uint32_t best_w = SIM_WORKERS;
+			uint32_t best_ov = 0;
+			int found = 0;
+			uint32_t r;
+			uint32_t w;
+
+			for (r = 0; r < SIM_LEAVES; r++) {
+				if (root_used[r])
+					continue;
+				if (uf_find(comp, r) != r)
+					continue;
+				for (w = 0; w < SIM_WORKERS; w++) {
+					uint32_t ov = 0;
+
+					if (worker_used[w])
+						continue;
+					for (i = 0; i < SIM_LEAVES; i++) {
+						if (uf_find(comp, i) == r && owner[i] == w)
+							ov++;
+					}
+					if (ov == 0)
+						continue;
+					if (!found || ov > best_ov || (ov == best_ov && w < best_w) ||
+					    (ov == best_ov && w == best_w && r < best_r)) {
+						found = 1;
+						best_ov = ov;
+						best_w = w;
+						best_r = r;
+					}
+				}
+			}
+			if (!found)
+				break;
+			root_worker[best_r] = best_w;
+			root_used[best_r] = 1;
+			worker_used[best_w] = 1;
+		}
+		for (i = 0; i < SIM_LEAVES; i++) {
+			if (uf_find(comp, i) != i)
+				continue;
+			if (root_used[i])
+				continue;
+			while (free_w < SIM_WORKERS && worker_used[free_w])
+				free_w++;
+			if (free_w >= SIM_WORKERS)
+				break;
+			root_worker[i] = free_w;
+			root_used[i] = 1;
+			worker_used[free_w] = 1;
+		}
+		for (i = 0; i < SIM_LEAVES; i++) {
+			uint32_t root = uf_find(comp, i);
+			uint32_t w = root_worker[root];
+
+			target[i] = w < SIM_WORKERS ? w : 0u;
+		}
+	}
+}
+
+static int leaf_eligible(const uint32_t *owner, const uint32_t *target, uint32_t leaf, uint32_t donor,
+			 uint32_t recv, int recv_owns)
+{
+	int d;
+	uint32_t n_target = 0;
+	uint32_t i;
+
+	if (owner[leaf] != donor || target[leaf] != recv)
+		return 0;
+	if (recv_owns)
+		return touches(owner, leaf, recv);
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (target[i] == recv)
+			n_target++;
+	}
+	for (d = 0; d < 4; d++) {
+		if (target[step_leaf(leaf, d)] != recv)
+			return 1;
+	}
+	return n_target == 1u;
+}
+
+static int piece_for(const struct sim_decide_in *in, const uint32_t *owner, const uint32_t *target,
+		     const uint8_t *moved, uint32_t donor, uint32_t recv, uint8_t *mask)
+{
+	uint8_t wanted[SIM_LEAVES];
+	uint32_t i;
+	int recv_owns;
+	int have = 0;
+	uint32_t best_w = 0;
+	uint32_t best_leaf = SIM_LEAVES;
+
+	memset(mask, 0, SIM_LEAVES);
+	memset(wanted, 0, sizeof wanted);
+	if (donor >= SIM_WORKERS || recv >= SIM_WORKERS || donor == recv || in->adopt_full[recv])
+		return 0;
+	recv_owns = owns_worker(owner, recv);
+	for (i = 0; i < SIM_LEAVES; i++) {
+		if (owner[i] == donor && target[i] == recv && !frozen_leaf(in, moved, i))
+			wanted[i] = 1;
+	}
+	for (i = 0; i < 4u; i++) {
+		uint32_t members[4];
+		uint8_t branch[SIM_LEAVES];
+		uint32_t k;
+		uint32_t w;
+		int ok = 1;
+		int touch = 0;
+		int frontier = 1;
+
+		branch_members(i, members);
+		memset(branch, 0, sizeof branch);
+		for (k = 0; k < 4u; k++) {
+			uint32_t leaf = members[k];
+
+			if (!wanted[leaf])
+				ok = 0;
+			branch[leaf] = 1;
+			if (recv_owns && touches(owner, leaf, recv))
+				touch = 1;
+			if (!leaf_eligible(owner, target, leaf, donor, recv, recv_owns))
+				frontier = 0;
+		}
+		if (!ok)
+			continue;
+		if (recv_owns) {
+			if (!touch)
+				continue;
+		} else if (!frontier) {
+			continue;
+		}
+		if (!remainder_ok(owner, donor, branch, 1))
+			continue;
+		w = mask_weight(in, branch);
+		if (!have || w > best_w || (w == best_w && members[0] < best_leaf)) {
+			have = 1;
+			best_w = w;
+			best_leaf = members[0];
+			memcpy(mask, branch, SIM_LEAVES);
+		}
+	}
+	{
+		uint8_t eligible[SIM_LEAVES];
+		uint8_t seen[SIM_LEAVES];
+
+		memset(eligible, 0, sizeof eligible);
+		memset(seen, 0, sizeof seen);
+		for (i = 0; i < SIM_LEAVES; i++) {
+			if (wanted[i] && leaf_eligible(owner, target, i, donor, recv, recv_owns))
+				eligible[i] = 1;
+		}
+		for (i = 0; i < SIM_LEAVES; i++) {
+			uint8_t comp[SIM_LEAVES];
+			uint32_t q[SIM_LEAVES];
+			uint32_t qh = 0;
+			uint32_t qt = 0;
+			uint32_t w;
+			uint32_t low;
+
+			if (!eligible[i] || seen[i])
+				continue;
+			memset(comp, 0, sizeof comp);
+			q[qt++] = i;
+			seen[i] = 1;
+			comp[i] = 1;
+			low = i;
+			while (qh < qt) {
+				uint32_t u = q[qh++];
+				int d;
+
+				for (d = 0; d < 4; d++) {
+					uint32_t v = step_leaf(u, d);
+
+					if (!eligible[v] || seen[v])
+						continue;
+					seen[v] = 1;
+					comp[v] = 1;
+					if (v < low)
+						low = v;
+					q[qt++] = v;
+				}
+			}
+			if (!remainder_ok(owner, donor, comp, 1))
+				continue;
+			w = mask_weight(in, comp);
+			if (!have || w > best_w || (w == best_w && low < best_leaf)) {
+				have = 1;
+				best_w = w;
+				best_leaf = low;
+				memcpy(mask, comp, SIM_LEAVES);
+			}
+		}
+	}
+	return have;
 }
 
 static int push_moves(struct sim_decide_out *out, const uint8_t *mask, uint32_t from, uint32_t to)
@@ -386,216 +833,19 @@ static int push_moves(struct sim_decide_out *out, const uint8_t *mask, uint32_t 
 	return 0;
 }
 
-static int accept_move(const struct sim_decide_in *in, struct sim_decide_out *out, uint32_t *owner,
-		       uint8_t *moved, uint8_t *used_from, uint8_t *used_to, const uint8_t *mask,
-		       uint32_t from, uint32_t to)
-{
-	uint32_t i;
-	int any = 0;
-
-	if (from >= SIM_WORKERS || to >= SIM_WORKERS || from == to)
-		return 0;
-	if (used_from[from] || used_to[to] || in->adopt_full[to])
-		return 0;
-	for (i = 0; i < SIM_LEAVES; i++) {
-		if (mask[i])
-			any = 1;
-	}
-	if (!any)
-		return 0;
-	if (!set_connected(mask))
-		return 0;
-	if (push_moves(out, mask, from, to) != 0)
-		return 0;
-	apply_mask(owner, mask, to);
-	for (i = 0; i < SIM_LEAVES; i++) {
-		if (mask[i])
-			moved[i] = 1;
-	}
-	used_from[from] = 1;
-	used_to[to] = 1;
-	return 1;
-}
-
-static void merge_side(const struct sim_decide_in *in, const uint32_t *owner, const uint8_t *moved,
-		       uint32_t donor_leaf, uint32_t donor, uint32_t recv, uint8_t *mask)
-{
-	uint32_t members[4];
-	uint32_t i;
-	int whole = 1;
-
-	memset(mask, 0, SIM_LEAVES);
-	branch_members(sim_branch_of(donor_leaf), members);
-	for (i = 0; i < 4u; i++) {
-		uint32_t leaf = members[i];
-
-		if (owner[leaf] != donor || frozen_leaf(in, moved, leaf))
-			whole = 0;
-	}
-	if (whole) {
-		for (i = 0; i < 4u; i++)
-			mask[members[i]] = 1;
-		if (remainder_ok(owner, donor, mask, 1))
-			return;
-		memset(mask, 0, SIM_LEAVES);
-	}
-	{
-		uint8_t border[SIM_LEAVES];
-		uint32_t q[SIM_LEAVES];
-		uint32_t qh = 0;
-		uint32_t qt = 0;
-
-		memset(border, 0, sizeof border);
-		if (owner[donor_leaf] == donor && !frozen_leaf(in, moved, donor_leaf) &&
-		    touches(owner, donor_leaf, recv)) {
-			q[qt++] = donor_leaf;
-			border[donor_leaf] = 1;
-		}
-		while (qh < qt) {
-			uint32_t u = q[qh++];
-			int d;
-
-			for (d = 0; d < 4; d++) {
-				uint32_t v = step_leaf(u, d);
-
-				if (border[v] || owner[v] != donor || frozen_leaf(in, moved, v))
-					continue;
-				if (!touches(owner, v, recv))
-					continue;
-				border[v] = 1;
-				q[qt++] = v;
-			}
-		}
-		if (remainder_ok(owner, donor, border, 1)) {
-			memcpy(mask, border, SIM_LEAVES);
-			return;
-		}
-		memset(mask, 0, SIM_LEAVES);
-		if (!frozen_leaf(in, moved, donor_leaf) && owner[donor_leaf] == donor) {
-			mask[donor_leaf] = 1;
-			if (!remainder_ok(owner, donor, mask, 1))
-				mask[donor_leaf] = 0;
-		}
-	}
-}
-
-static void best_split(const struct sim_decide_in *in, const uint32_t *owner, const uint8_t *moved,
-		       uint32_t donor, uint32_t recv, uint32_t target, uint8_t *best)
-{
-	uint8_t border[SIM_LEAVES];
-	uint32_t ids[SIM_LEAVES];
-	uint32_t n = 0;
-	uint32_t i;
-	uint32_t best_w = 0;
-	int best_whole = 0;
-	uint32_t b;
-
-	memset(best, 0, SIM_LEAVES);
-	memset(border, 0, sizeof border);
-	for (i = 0; i < SIM_LEAVES; i++) {
-		if (owner[i] != donor || frozen_leaf(in, moved, i))
-			continue;
-		if (!touches(owner, i, recv))
-			continue;
-		border[i] = 1;
-		ids[n++] = i;
-	}
-	for (b = 0; b < 4u; b++) {
-		uint32_t members[4];
-		uint8_t mask[SIM_LEAVES];
-		uint32_t w;
-		int ok = 1;
-		int adjacent = 0;
-
-		branch_members(b, members);
-		memset(mask, 0, sizeof mask);
-		for (i = 0; i < 4u; i++) {
-			uint32_t leaf = members[i];
-
-			if (owner[leaf] != donor || frozen_leaf(in, moved, leaf))
-				ok = 0;
-			if (touches(owner, leaf, recv))
-				adjacent = 1;
-			mask[leaf] = 1;
-		}
-		if (!ok || !adjacent)
-			continue;
-		w = mask_weight(in, mask);
-		if (w == 0 || w > target)
-			continue;
-		if (!remainder_ok(owner, donor, mask, 0))
-			continue;
-		if (w > best_w || (w == best_w && !best_whole)) {
-			best_w = w;
-			best_whole = 1;
-			memcpy(best, mask, SIM_LEAVES);
-		}
-	}
-	if (n > 0 && n <= 16u) {
-		uint32_t lim = 1u << n;
-		uint32_t bits;
-
-		for (bits = 1; bits < lim; bits++) {
-			uint8_t mask[SIM_LEAVES];
-			uint32_t w;
-
-			memset(mask, 0, sizeof mask);
-			for (i = 0; i < n; i++) {
-				if (bits & (1u << i))
-					mask[ids[i]] = 1;
-			}
-			w = mask_weight(in, mask);
-			if (w == 0 || w > target || w < best_w)
-				continue;
-			if (w == best_w && best_whole)
-				continue;
-			if (!set_connected(mask))
-				continue;
-			if (!remainder_ok(owner, donor, mask, 0))
-				continue;
-			best_w = w;
-			best_whole = 0;
-			memcpy(best, mask, SIM_LEAVES);
-		}
-	}
-}
-
-static int shares_lighter(const struct sim_decide_in *in, const uint32_t *owner, uint32_t w)
-{
-	uint32_t i;
-	uint64_t mine = worker_busy(&in->worker[w]);
-
-	for (i = 0; i < SIM_LEAVES; i++) {
-		int d;
-
-		if (owner[i] != w)
-			continue;
-		for (d = 0; d < 4; d++) {
-			uint32_t ow = owner[step_leaf(i, d)];
-
-			if (ow >= SIM_WORKERS || ow == w)
-				continue;
-			if (worker_busy(&in->worker[ow]) < mine)
-				return 1;
-		}
-	}
-	return 0;
-}
-
 int sim_decide(const struct sim_decide_in *in, struct sim_decide_out *out)
 {
 	uint32_t owner[SIM_LEAVES];
+	uint32_t target[SIM_LEAVES];
 	uint8_t moved[SIM_LEAVES];
-	uint8_t used_from[SIM_WORKERS];
-	uint8_t used_to[SIM_WORKERS];
-	struct edge {
-		uint32_t leaf;
-		int dir;
-		uint32_t score;
-	} edges[SIM_LEAVES * 2];
-	uint32_t ne = 0;
+	uint8_t best[SIM_LEAVES];
 	uint32_t i;
-	int use_edge;
+	uint32_t donor;
+	uint32_t recv;
+	uint32_t best_w = 0;
+	uint32_t best_from = SIM_WORKERS;
+	uint32_t best_to = SIM_WORKERS;
+	int have = 0;
 	int any_local = 0;
 
 	if (in == NULL || out == NULL)
@@ -613,216 +863,33 @@ int sim_decide(const struct sim_decide_in *in, struct sim_decide_out *out)
 		out->skipped = 1;
 		return 0;
 	}
-	memset(moved, 0, sizeof moved);
-	memset(used_from, 0, sizeof used_from);
-	memset(used_to, 0, sizeof used_to);
 	for (i = 0; i < SIM_LEAVES; i++)
 		owner[i] = in->leaf[i].owner;
-	use_edge = any_edge_count(in);
-	for (i = 0; i < SIM_LEAVES; i++) {
-		int d;
-
-		for (d = DIR_N; d <= DIR_E; d++) {
-			uint32_t nb = step_leaf(i, d);
-
-			if (owner[i] >= SIM_WORKERS || owner[nb] >= SIM_WORKERS)
-				continue;
-			if (owner[i] == owner[nb])
-				continue;
-			if (ne >= (uint32_t)(sizeof edges / sizeof edges[0]))
-				continue;
-			edges[ne].leaf = i;
-			edges[ne].dir = d;
-			edges[ne].score = edge_score(in, i, d, use_edge);
-			ne++;
-		}
-	}
-	for (i = 1; i < ne; i++) {
-		struct edge key = edges[i];
-		uint32_t j = i;
-
-		while (j > 0 && (edges[j - 1u].score < key.score ||
-				 (edges[j - 1u].score == key.score &&
-				  (edges[j - 1u].leaf > key.leaf ||
-				   (edges[j - 1u].leaf == key.leaf && edges[j - 1u].dir > key.dir))))) {
-			edges[j] = edges[j - 1u];
-			j--;
-		}
-		edges[j] = key;
-	}
-	for (i = 0; i < ne; i++) {
-		uint32_t a = edges[i].leaf;
-		uint32_t b = step_leaf(a, edges[i].dir);
-		uint32_t oa = owner[a];
-		uint32_t ob = owner[b];
-		uint32_t donor;
-		uint32_t recv;
-		uint32_t donor_leaf;
-		uint8_t mask[SIM_LEAVES];
-		uint64_t ba;
-		uint64_t bb;
-
-		if (oa >= SIM_WORKERS || ob >= SIM_WORKERS || oa == ob)
-			continue;
-		ba = worker_busy(&in->worker[oa]);
-		bb = worker_busy(&in->worker[ob]);
-		if (!(in->worker[oa].wait_ns > in->worker[oa].local_ns ||
-		      in->worker[ob].wait_ns > in->worker[ob].local_ns))
-			continue;
-		if (ba == bb)
-			continue;
-		if (ba < bb) {
-			donor = oa;
-			recv = ob;
-			donor_leaf = a;
-		} else {
-			donor = ob;
-			recv = oa;
-			donor_leaf = b;
-		}
-		merge_side(in, owner, moved, donor_leaf, donor, recv, mask);
-		accept_move(in, out, owner, moved, used_from, used_to, mask, donor, recv);
-	}
-	{
-		uint32_t order[SIM_WORKERS];
-		uint32_t nord = 0;
-		uint32_t s;
-
-		for (s = 0; s < SIM_WORKERS; s++)
-			order[nord++] = s;
-		for (s = 1; s < nord; s++) {
-			uint32_t key = order[s];
-			uint32_t j = s;
-
-			while (j > 0 && worker_busy(&in->worker[order[j - 1u]]) <
-						worker_busy(&in->worker[key])) {
-				order[j] = order[j - 1u];
-				j--;
-			}
-			order[j] = key;
-		}
-		for (s = 0; s < nord; s++) {
-			uint32_t donor = order[s];
-			uint32_t recv = SIM_WORKERS;
-			uint64_t light = UINT64_MAX;
-			uint32_t leaf;
-			uint32_t target;
-			uint32_t wd;
-			uint32_t wr;
+	color_targets(in, owner, target);
+	memset(moved, 0, sizeof moved);
+	memset(best, 0, sizeof best);
+	for (donor = 0; donor < SIM_WORKERS; donor++) {
+		for (recv = 0; recv < SIM_WORKERS; recv++) {
 			uint8_t mask[SIM_LEAVES];
+			uint32_t w;
 
-			if (used_from[donor])
+			if (!piece_for(in, owner, target, moved, donor, recv, mask))
 				continue;
-			for (leaf = 0; leaf < SIM_LEAVES; leaf++) {
-				int d;
-
-				if (owner[leaf] != donor)
-					continue;
-				for (d = 0; d < 4; d++) {
-					uint32_t ow = owner[step_leaf(leaf, d)];
-					uint64_t bsy;
-
-					if (ow >= SIM_WORKERS || ow == donor || used_to[ow])
-						continue;
-					bsy = worker_busy(&in->worker[ow]);
-					if (recv == SIM_WORKERS || bsy < light ||
-					    (bsy == light && ow < recv)) {
-						light = bsy;
-						recv = ow;
-					}
-				}
-			}
-			if (recv >= SIM_WORKERS)
-				continue;
-			if (worker_busy(&in->worker[donor]) <= 2ull * worker_busy(&in->worker[recv]))
-				continue;
-			wd = worker_weight(in, owner, donor);
-			wr = worker_weight(in, owner, recv);
-			if (wd <= wr)
-				continue;
-			target = (wd - wr) / 2u;
-			if (target == 0)
-				continue;
-			best_split(in, owner, moved, donor, recv, target, mask);
-			accept_move(in, out, owner, moved, used_from, used_to, mask, donor, recv);
-		}
-	}
-	{
-		uint32_t empty = SIM_WORKERS;
-		uint32_t w;
-		uint32_t best_b = 4u;
-		uint32_t best_owner = SIM_WORKERS;
-		uint32_t best_actors = 0;
-		uint32_t best_w = 0;
-
-		for (w = 0; w < SIM_WORKERS; w++) {
-			uint32_t leaf;
-			int owns = 0;
-
-			if (used_to[w] || in->adopt_full[w])
-				continue;
-			for (leaf = 0; leaf < SIM_LEAVES; leaf++) {
-				if (owner[leaf] == w)
-					owns = 1;
-			}
-			if (!owns) {
-				empty = w;
-				break;
-			}
-		}
-		if (empty < SIM_WORKERS) {
-			for (w = 0; w < SIM_WORKERS; w++) {
-				uint32_t b;
-
-				if (used_from[w])
-					continue;
-				if (worker_busy(&in->worker[w]) < SIM_MS)
-					continue;
-				if (shares_lighter(in, owner, w))
-					continue;
-				for (b = 0; b < 4u; b++) {
-					uint32_t members[4];
-					uint32_t actors = 0;
-					uint32_t weight = 0;
-					int ok = 1;
-					uint32_t k;
-
-					branch_members(b, members);
-					for (k = 0; k < 4u; k++) {
-						uint32_t leaf = members[k];
-
-						if (owner[leaf] != w || frozen_leaf(in, moved, leaf))
-							ok = 0;
-						actors += in->leaf[leaf].actors;
-						weight += leaf_weight(&in->leaf[leaf]);
-					}
-					if (!ok || actors < 2u)
-						continue;
-					if (actors > best_actors ||
-					    (actors == best_actors && weight > best_w) ||
-					    (actors == best_actors && weight == best_w && b < best_b)) {
-						best_actors = actors;
-						best_w = weight;
-						best_b = b;
-						best_owner = w;
-					}
-				}
-			}
-			if (best_owner < SIM_WORKERS && best_b < 4u) {
-				uint32_t members[4];
-				uint8_t mask[SIM_LEAVES];
-				uint32_t k;
-
-				branch_members(best_b, members);
-				memset(mask, 0, sizeof mask);
-				for (k = 0; k < 4u; k++)
-					mask[members[k]] = 1;
-				if (remainder_ok(owner, best_owner, mask, 1))
-					accept_move(in, out, owner, moved, used_from, used_to, mask,
-						    best_owner, empty);
+			w = mask_weight(in, mask);
+			if (!have || w > best_w || (w == best_w && recv < best_to) ||
+			    (w == best_w && recv == best_to && donor < best_from)) {
+				have = 1;
+				best_w = w;
+				best_from = donor;
+				best_to = recv;
+				memcpy(best, mask, SIM_LEAVES);
 			}
 		}
 	}
+	if (!have)
+		return 0;
+	if (push_moves(out, best, best_from, best_to) != 0)
+		return -1;
 	return 0;
 }
 
@@ -2220,6 +2287,7 @@ static void apply_releases(struct sim_runtime *rt, const uint32_t *snap, uint32_
 		uint32_t actors;
 		uint32_t current;
 		int on = 0;
+		int d;
 
 		pthread_mutex_lock(&rt->mu);
 		if (rt->release_on[index] && leaf_owner(rt, index) == tls_worker) {
@@ -2234,6 +2302,11 @@ static void apply_releases(struct sim_runtime *rt, const uint32_t *snap, uint32_
 		if (!on)
 			continue;
 		__atomic_store_n(&rt->dir[index].owner, to, __ATOMIC_RELEASE);
+		pthread_mutex_lock(&rt->mu);
+		rt->hold[index] = 2;
+		for (d = 0; d < 4; d++)
+			rt->hold[step_leaf(index, d)] = 2;
+		pthread_mutex_unlock(&rt->mu);
 		actors = count_actors(rt, rt->leaf[index].world);
 		current = rt->sum_commands[index] + rt->sum_actors[index] + rt->sum_arrivals[index];
 		if (current == 0)
@@ -2295,6 +2368,15 @@ static void publish_stats(struct sim_runtime *rt, uint32_t worker, const uint32_
 		rt->sum_commands[index] += rt->leaf[index].tick_commands;
 		rt->sum_arrivals[index] += rt->leaf[index].tick_arrivals;
 		rt->sum_actors[index] = count_actors(rt, rt->leaf[index].world);
+		{
+			uint32_t face[4];
+
+			memset(face, 0, sizeof face);
+			if (rt->fns.face_actors != NULL && rt->leaf[index].world != NULL)
+				rt->fns.face_actors(rt->leaf[index].world, face);
+			for (d = 0; d < 4; d++)
+				rt->sum_face[index][d] = face[d];
+		}
 		for (d = 0; d < 4; d++) {
 			rt->sum_edge[index][d] += rt->leaf[index].tick_edge[d];
 			rt->leaf[index].tick_edge[d] = 0;
@@ -2599,10 +2681,13 @@ static void balancer_once(struct sim_runtime *rt)
 		in.leaf[i].actors = rt->sum_actors[i];
 		in.leaf[i].arrivals = rt->sum_arrivals[i];
 		in.leaf[i].owner = leaf_owner(rt, i);
-		for (d = 0; d < 4; d++)
+		for (d = 0; d < 4; d++) {
 			in.leaf[i].edge[d] = rt->sum_edge[i][d];
+			in.leaf[i].face[d] = rt->sum_face[i][d];
+		}
 		in.released[i] = rt->released_window[i];
 		in.release_waiting[i] = rt->release_on[i] ? 1u : 0u;
+		in.hold[i] = rt->hold[i];
 	}
 	pthread_mutex_unlock(&rt->mu);
 	if (sim_decide(&in, &out) != 0)
@@ -2618,9 +2703,13 @@ static void balancer_once(struct sim_runtime *rt)
 		rt->sum_commands[i] = 0;
 		rt->sum_actors[i] = 0;
 		rt->sum_arrivals[i] = 0;
-		for (d = 0; d < 4; d++)
+		for (d = 0; d < 4; d++) {
 			rt->sum_edge[i][d] = 0;
+			rt->sum_face[i][d] = 0;
+		}
 		rt->released_window[i] = 0;
+		if (rt->hold[i] > 0)
+			rt->hold[i]--;
 	}
 	pthread_mutex_unlock(&rt->mu);
 	post_decide(rt, &out);

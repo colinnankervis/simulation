@@ -1,6 +1,5 @@
 /* Decide, phase, and store tests. No MySQL. Stores stay under /tmp.
- * Leaf 6 is (2,1). Cold owner of branches 0 and 1 is worker 0, so
- * leaves 6 and 7 share worker 0. Leaf 10 is (2,2), branch 3, worker 1.
+ * Leaf 6 is (2,1). Cold start puts every leaf on worker 0.
  * West of leaf 6 is leaf 5. An empty ENTER is admitted on leaf 6.
  */
 
@@ -89,121 +88,192 @@ static int same_moves(const struct sim_decide_out *out, const uint32_t *leaves, 
 static void test_geometry(void)
 {
 	uint32_t i;
-	int worker2 = 0;
 
 	expect(sim_leaf_at(2, 1) == 6u, "leaf (2,1) is 6");
 	expect(sim_leaf_at(3, 1) == 7u, "leaf (3,1) is 7");
 	expect(sim_leaf_at(1, 1) == 5u, "leaf (1,1) is 5");
 	expect(sim_leaf_at(2, 2) == 10u, "leaf (2,2) is 10");
 	expect(sim_leaf_at(0, 1) == 4u, "leaf (0,1) is 4");
+	expect(sim_cold_owner(5) == 0u, "leaf 5 cold owner is worker 0");
 	expect(sim_cold_owner(6) == 0u, "leaf 6 cold owner is worker 0");
 	expect(sim_cold_owner(7) == 0u, "leaf 7 cold owner is worker 0");
-	expect(sim_cold_owner(5) == 0u, "leaf 5 cold owner is worker 0");
-	expect(sim_cold_owner(10) == 1u, "leaf 10 cold owner is worker 1");
-	for (i = 0; i < SIM_LEAVES; i++) {
-		if (sim_cold_owner(i) == 2u)
-			worker2 = 1;
-	}
-	expect(!worker2, "worker 2 owns nothing at cold start");
+	expect(sim_cold_owner(10) == 0u, "leaf 10 cold owner is worker 0");
+	for (i = 0; i < SIM_LEAVES; i++)
+		expect(sim_cold_owner(i) == 0u, "every leaf starts on worker 0");
 }
 
-/* Wait above local time on the cut. The lighter side is branch 0. */
-static void test_merge(void)
+static void arm(struct sim_decide_in *in)
 {
-	struct sim_decide_in in;
-	struct sim_decide_out out;
-	uint32_t leaves[4] = { 0u, 1u, 4u, 5u };
-
-	cold_in(&in);
-	in.worker[0].local_ns = 2u * MS;
-	in.worker[0].wait_ns = 3u * MS;
-	in.worker[1].local_ns = 10u * MS;
-	expect(sim_decide(&in, &out) == 0, "merge decide");
-	if (!same_moves(&out, leaves, 4, 0, 1)) {
-		fail("merge moves branch 0 onto worker 1");
-		dump_moves("merge", &out);
-	}
+	cold_in(in);
+	in->worker[0].local_ns = MS;
 }
 
-/* Busiest worker is more than twice its neighbor. Target is half the
- * excess, weight 2. On the cold torus every leaf worker 0 owns touches
- * worker 1, so the border is all eight. Leaf 4 weighs 3 and stays,
- * because adding it passes the cap. The other seven weigh 2.
- */
-static void test_split(void)
-{
-	struct sim_decide_in in;
-	struct sim_decide_out out;
-	uint32_t leaves[7] = { 0u, 1u, 2u, 3u, 5u, 6u, 7u };
-
-	cold_in(&in);
-	in.worker[0].local_ns = 10u * MS;
-	in.worker[1].local_ns = 1u * MS;
-	in.leaf[4].actors = 3;
-	in.leaf[5].actors = 2;
-	expect(sim_decide(&in, &out) == 0, "split decide");
-	if (!same_moves(&out, leaves, 7, 0, 1)) {
-		fail("split moves the border strip of weight 2");
-		dump_moves("split", &out);
-	}
-}
-
-/* A busy branch with no lighter neighbor seeds the empty worker. */
-static void test_seed(void)
-{
-	struct sim_decide_in in;
-	struct sim_decide_out out;
-	uint32_t leaves[4] = { 0u, 1u, 4u, 5u };
-
-	cold_in(&in);
-	in.worker[0].local_ns = 2u * MS;
-	in.worker[1].local_ns = 3u * MS;
-	in.leaf[0].actors = 2;
-	expect(sim_decide(&in, &out) == 0, "seed decide");
-	if (!same_moves(&out, leaves, 4, 0, 2)) {
-		fail("seed moves branch 0 onto worker 2");
-		dump_moves("seed", &out);
-	}
-}
-
-static void test_seed_small(void)
+/* One actor is not a crowd. The server stays one region. */
+static void test_one_actor(void)
 {
 	struct sim_decide_in in;
 	struct sim_decide_out out;
 
-	cold_in(&in);
-	in.worker[0].local_ns = 2u * MS;
-	in.worker[1].local_ns = 3u * MS;
-	in.leaf[0].actors = 1;
-	expect(sim_decide(&in, &out) == 0, "small seed decide");
+	arm(&in);
+	in.leaf[5].actors = 1;
+	expect(sim_decide(&in, &out) == 0, "one actor decide");
 	if (out.skipped || out.n != 0) {
-		fail("a branch with fewer than 2 actors stays put");
-		dump_moves("seed-small", &out);
+		fail("one actor stays on worker 0");
+		dump_moves("one-actor", &out);
 	}
 }
 
-/* The only heavy leaf is the middle of a row. Giving it away would
- * split the donor, and it is heavier than the half-excess cap.
+/* The crowd sits inside worker 0. Empty leaves on worker 1 walk
+ * back one border leaf at a time. Leaf 0 is the lightest such piece.
  */
-static void test_enclave(void)
+static void test_buried(void)
 {
 	struct sim_decide_in in;
 	struct sim_decide_out out;
 	uint32_t i;
+	uint32_t leaf0[1] = { 0u };
+	uint32_t keep[5] = { 1u, 4u, 5u, 6u, 9u };
 
-	memset(&in, 0, sizeof in);
+	arm(&in);
 	for (i = 0; i < SIM_LEAVES; i++)
 		in.leaf[i].owner = 1u;
-	in.leaf[0].owner = 0u;
-	in.leaf[1].owner = 0u;
-	in.leaf[2].owner = 0u;
-	in.leaf[1].actors = 5;
-	in.worker[0].local_ns = 10u * MS;
-	in.worker[1].local_ns = 1u * MS;
-	expect(sim_decide(&in, &out) == 0, "enclave decide");
+	for (i = 0; i < 5u; i++)
+		in.leaf[keep[i]].owner = 0u;
+	in.leaf[5].actors = 2;
+	expect(sim_decide(&in, &out) == 0, "buried decide");
+	if (!same_moves(&out, leaf0, 1, 1, 0)) {
+		fail("buried crowd pulls leaf 0 onto worker 0");
+		dump_moves("buried", &out);
+	}
+}
+
+/* Seeds 5 and 15. The seed inside the smaller basin stays put.
+ * The gift is the border leaf with the lowest index.
+ */
+static void test_two_crowds(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t leaf3[1] = { 3u };
+
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[15].actors = 2;
+	expect(sim_decide(&in, &out) == 0, "two crowds decide");
+	if (!same_moves(&out, leaf3, 1, 0, 1)) {
+		fail("two crowds hand leaf 3 to worker 1");
+		dump_moves("two-crowds", &out);
+	}
+}
+
+/* Worker 1 already owns leaf 7, which touches branch 3. That whole
+ * branch is the gift, including the interior seed.
+ */
+static void test_branch_touch(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t leaves[4] = { 10u, 11u, 14u, 15u };
+
+	arm(&in);
+	in.leaf[0].actors = 2;
+	in.leaf[15].actors = 2;
+	in.leaf[7].owner = 1u;
+	expect(sim_decide(&in, &out) == 0, "branch touch decide");
+	if (!same_moves(&out, leaves, 4, 0, 1)) {
+		fail("branch 3 moves onto the worker that touches it");
+		dump_moves("branch-touch", &out);
+	}
+}
+
+/* A crossing of 2, or one actor on the shared rim, is one crowd. */
+static void test_crowd_face(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[6].actors = 2;
+	in.leaf[5].edge[1] = 2;
+	expect(sim_decide(&in, &out) == 0, "price decide");
 	if (out.skipped || out.n != 0) {
-		fail("enclave is refused");
-		dump_moves("enclave", &out);
+		fail("a price of 2 keeps the two heavy leaves together");
+		dump_moves("price", &out);
+	}
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[6].actors = 2;
+	in.leaf[5].face[1] = 1;
+	expect(sim_decide(&in, &out) == 0, "rim decide");
+	if (out.skipped || out.n != 0) {
+		fail("an actor on the rim keeps the two heavy leaves together");
+		dump_moves("rim", &out);
+	}
+}
+
+static void price_one_edges(struct sim_decide_in *in)
+{
+	uint32_t i;
+
+	for (i = 0; i < SIM_LEAVES; i++) {
+		in->leaf[i].edge[0] = 1;
+		in->leaf[i].edge[1] = 1;
+	}
+}
+
+static void test_price_one(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[15].actors = 2;
+	price_one_edges(&in);
+	expect(sim_decide(&in, &out) == 0, "price one decide");
+	if (out.skipped || out.n != 0) {
+		fail("price 1 on one owner does not open a region");
+		dump_moves("price-one", &out);
+	}
+}
+
+static void test_price_one_split(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t basin15[6] = { 3u, 10u, 11u, 12u, 14u, 15u };
+	uint32_t i;
+
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[15].actors = 2;
+	price_one_edges(&in);
+	for (i = 0; i < 6u; i++)
+		in.leaf[basin15[i]].owner = 1u;
+	expect(sim_decide(&in, &out) == 0, "price one split decide");
+	if (out.skipped || out.n != 0) {
+		fail("price 1 does not heal a split and does not open another");
+		dump_moves("price-one-split", &out);
+	}
+}
+
+static void test_hold(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t held[5] = { 3u, 10u, 11u, 12u, 14u };
+	uint32_t i;
+
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[15].actors = 2;
+	for (i = 0; i < 5u; i++)
+		in.hold[held[i]] = 1;
+	expect(sim_decide(&in, &out) == 0, "hold decide");
+	if (out.skipped || out.n != 0) {
+		fail("a held border posts nothing");
+		dump_moves("hold", &out);
 	}
 }
 
@@ -221,59 +291,127 @@ static void test_pause(void)
 	expect(out.skipped == 1 && out.n == 0, "pause posts nothing");
 }
 
-/* Leaf 4 is the only leaf worker 0 owns, and it was released. */
-static void test_released(void)
+/* Leaf 3 is frozen. The next border piece is the component that
+ * holds the lowest remaining leaf.
+ */
+static void test_released_border(void)
 {
 	struct sim_decide_in in;
 	struct sim_decide_out out;
-	uint32_t i;
-	uint32_t leaf4[1] = { 4u };
+	uint32_t leaves[3] = { 10u, 11u, 14u };
 
-	memset(&in, 0, sizeof in);
-	for (i = 0; i < SIM_LEAVES; i++)
-		in.leaf[i].owner = 1u;
-	in.leaf[4].owner = 0u;
-	in.worker[0].local_ns = 1u * MS;
-	in.worker[0].wait_ns = 2u * MS;
-	in.worker[1].local_ns = 10u * MS;
-	expect(sim_decide(&in, &out) == 0, "unreleased decide");
-	if (!same_moves(&out, leaf4, 1, 0, 1)) {
-		fail("an unreleased leaf 4 moves onto worker 1");
-		dump_moves("unreleased", &out);
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[15].actors = 2;
+	in.released[3] = 1;
+	expect(sim_decide(&in, &out) == 0, "released border decide");
+	if (!same_moves(&out, leaves, 3, 0, 1)) {
+		fail("a frozen leaf 3 leaves the next border piece");
+		dump_moves("released-border", &out);
 	}
-	in.released[4] = 1;
-	expect(sim_decide(&in, &out) == 0, "released decide");
+}
+
+static void test_adopt_full(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[15].actors = 2;
+	in.adopt_full[1] = 1;
+	expect(sim_decide(&in, &out) == 0, "adopt full decide");
 	if (out.skipped || out.n != 0) {
-		fail("a leaf released this window stays put");
-		dump_moves("released", &out);
+		fail("a full inbox does not pick another worker");
+		dump_moves("adopt-full", &out);
 	}
 }
 
-/* Two donors border worker 1. The higher-score cut takes the receiver. */
-static void test_one_receiver(void)
+static void test_two_receivers(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t leaves[3] = { 5u, 6u, 9u };
+
+	arm(&in);
+	in.leaf[0].actors = 2;
+	in.leaf[5].actors = 2;
+	in.leaf[15].actors = 2;
+	expect(sim_decide(&in, &out) == 0, "two receivers decide");
+	if (!same_moves(&out, leaves, 3, 0, 1)) {
+		fail("equal gifts take the lower receiver");
+		dump_moves("two-receivers", &out);
+	}
+}
+
+/* Leaves 5 and 2 share a corner and no edge. */
+static void test_corner(void)
 {
 	struct sim_decide_in in;
 	struct sim_decide_out out;
 	uint32_t i;
-	uint32_t leaf4[1] = { 4u };
+	uint32_t to;
 
-	memset(&in, 0, sizeof in);
-	for (i = 0; i < SIM_LEAVES; i++)
-		in.leaf[i].owner = 1u;
-	in.leaf[4].owner = 0u;
-	in.leaf[12].owner = 2u;
-	in.worker[0].local_ns = 1u * MS;
-	in.worker[0].wait_ns = 3u * MS;
-	in.worker[2].local_ns = 1u * MS;
-	in.worker[2].wait_ns = 3u * MS;
-	in.worker[1].local_ns = 20u * MS;
-	in.leaf[4].edge[0] = 10;
-	expect(sim_decide(&in, &out) == 0, "receiver decide");
-	if (!same_moves(&out, leaf4, 1, 0, 1)) {
-		fail("one receiver gets one move");
-		dump_moves("receiver", &out);
+	arm(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[2].actors = 2;
+	expect(sim_decide(&in, &out) == 0, "corner decide");
+	if (out.skipped || out.n == 0) {
+		fail("a shared corner is two crowds");
+		dump_moves("corner", &out);
+		return;
+	}
+	to = out.move[0].to_owner;
+	for (i = 0; i < out.n; i++) {
+		if (out.move[i].from_owner != 0u || out.move[i].to_owner != to) {
+			fail("corner moves stay on one receiver");
+			dump_moves("corner", &out);
+			return;
+		}
 	}
 }
+
+static void test_not_branch(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+	uint32_t branch[4] = { 0u, 1u, 4u, 5u };
+	uint32_t i;
+
+	arm(&in);
+	in.leaf[0].actors = 2;
+	in.leaf[1].actors = 2;
+	expect(sim_decide(&in, &out) == 0, "adjacent seeds decide");
+	if (out.skipped || out.n == 0) {
+		fail("two adjacent seeds open a region");
+		dump_moves("adjacent", &out);
+		return;
+	}
+	for (i = 0; i < out.n; i++) {
+		if (out.move[i].from_owner != 0u || out.move[i].to_owner != 1u) {
+			fail("adjacent seeds move from worker 0 to worker 1");
+			dump_moves("adjacent", &out);
+			return;
+		}
+	}
+	if (same_moves(&out, branch, 4, 0, 1)) {
+		fail("the gift is not branch 0");
+		dump_moves("adjacent", &out);
+	}
+}
+
+static void test_idle(void)
+{
+	struct sim_decide_in in;
+	struct sim_decide_out out;
+
+	cold_in(&in);
+	in.leaf[5].actors = 2;
+	in.leaf[15].actors = 2;
+	expect(sim_decide(&in, &out) == 0, "idle decide");
+	expect(out.skipped == 1 && out.n == 0, "under 1 ms posts nothing");
+}
+
 
 struct stub_body {
 	int live;
@@ -534,6 +672,12 @@ static void test_phase(void)
 	expect(sim_runtime_find_actor(rt, 9, &leaf, &x, &y) == 0 && leaf == 7u && x == 0 && y == 0,
 	       "same-owner step lands on leaf 7 local (0,0)");
 
+	expect(sim_test_request_release(rt, 10, 1) == 0, "request release of leaf 10");
+	deadline = now_ms() + 3000;
+	while (now_ms() < deadline && sim_runtime_owner(rt, 10) != 1u)
+		usleep(20000);
+	expect(sim_runtime_owner(rt, 10) == 1u, "leaf 10 is worker 1 before the foreign step");
+
 	place(&bodies[6], 11, 0, 199);
 	memset(&slot, 0, sizeof slot);
 	slot.actor_id = 11;
@@ -548,6 +692,7 @@ static void test_phase(void)
 	} else {
 		expect(row.during_local == 0u, "foreign step arrives after local");
 		expect(row.src_phase == 1u, "foreign step waits for local-complete");
+		expect(row.worker == 1u, "foreign step arrives on worker 1");
 	}
 	deadline = now_ms() + 3000;
 	while (now_ms() < deadline &&
@@ -610,6 +755,7 @@ static void ruleset_fns(struct sim_fns *fns)
 	fns->cell_restore = ruleset6_cell_restore;
 	fns->cell_deny = ruleset6_cell_deny;
 	fns->entity_ids = ruleset6_entity_ids;
+	fns->face_actors = ruleset6_face_actors;
 }
 
 static int plains_store(unsigned char **bytes, size_t *nbytes)
@@ -1123,6 +1269,14 @@ static void test_pause_route(void)
 	expect(sim_test_kind_at(rt, 7, RULESET6_KIND_HALL, 0, local_y, NULL),
 	       "east hall is leaf 7 local (0,199)");
 	expect(cell_is(rt, 0, 6, 7, 1, 0), "east create runs on the owner");
+	expect(sim_test_request_release(rt, 10, 1) == 0, "release leaf 10 onto worker 1");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && sim_runtime_owner(rt, 10) != 1u)
+		usleep(20000);
+	if (sim_runtime_owner(rt, 10) != 1u) {
+		fail("leaf 10 is worker 1 before the north create");
+		goto out;
+	}
 	push_cmd(rt, 6, 6, (uint16_t)PROTO_ACTION_CREATE, world_x, world_y + 1, RULESET6_KIND_HALL,
 		 "push north hall");
 	deadline = now_ms() + 10000;
@@ -1210,14 +1364,21 @@ out:
 int main(void)
 {
 	test_geometry();
-	test_merge();
-	test_split();
-	test_seed();
-	test_seed_small();
-	test_enclave();
+	test_one_actor();
+	test_buried();
+	test_two_crowds();
+	test_branch_touch();
+	test_crowd_face();
+	test_price_one();
+	test_price_one_split();
+	test_hold();
 	test_pause();
-	test_released();
-	test_one_receiver();
+	test_released_border();
+	test_adopt_full();
+	test_two_receivers();
+	test_corner();
+	test_not_branch();
+	test_idle();
 	test_phase();
 	test_nine();
 	test_empty();

@@ -124,7 +124,7 @@ Duty
 
 It owns the leaves and the game loop. It writes each leaf image in
 the scaffold memfd. The communication daemon reads those images and
-queues actions on the leaf that holds the body. Three workers drain
+queues actions on the leaf that holds the body. Sixteen workers drain
 the leaf queues. A worker calls the ruleset's `apply` for each slot
 on the leaves it owns. Workers do not lock each other's leaves.
 Session records hold the ENTER annex, the capability annexes, and
@@ -407,12 +407,12 @@ Startup loads each `leaf/<index>.str` that exists and leaves the
 others absent. It does not generate. A file found at startup is
 not generated again.
 
-Three workers drain the leaf queues. Cold start gives worker 0
-branches 0 and 1, and worker 1 branches 2 and 3. Worker 2 owns
-nothing. Branch id is `(ly / 2) * 2 + (lx / 2)`. One worker does
-not own both diagonal tiles. The owner id is the leaf record's
-`owner` word. Communication enqueues on the leaf queue and wakes
-the owner it read.
+Sixteen workers drain the leaf queues. Cold start puts every leaf
+on worker 0. The other workers own nothing and park until a handoff
+gives them a leaf. A worker that sheds its last leaf parks again.
+Branch id is `(ly / 2) * 2 + (lx / 2)`. The owner id is the leaf
+record's `owner` word. Communication enqueues on the leaf queue and
+wakes the owner it read.
 
 A worker snapshots its leaves for the local phase and the arrival
 phase. A neighbor with the same owner is applied in the local
@@ -438,27 +438,37 @@ once, on its owner. After that publish a paused worker takes no new
 commands and does not start another tick. Bodies already removed
 still arrive. The balancer posts nothing while pause is set.
 
-The balancer runs about once a second. Busy load is local-phase
-time plus time spent waiting on a foreign neighbor, including a
-generate stall. Leaf weight is commands, actors, and foreign
-arrivals. It only posts release requests. The current owner writes
-that leaf's `owner` word after arrival and before the next local
-phase, then wakes the new owner when the queue is not empty.
-Changing owner does not clear `present`. It skips while every
-local-phase time is under 1 ms, while a release for that leaf is
-already waiting, or while that leaf changed owner in this window.
-One worker gives away at most one move per decision, and one worker
-receives at most one. A full adopt inbox leaves the owner unchanged.
+The balancer runs about once a second. It colors the sixteen leaves
+and hands one connected piece from one donor to one receiver. Busy
+load is local-phase time plus time spent waiting on a foreign
+neighbor, including a generate stall. Leaf weight is commands,
+actors, and foreign arrivals. A leaf is heavy at weight 2 or more.
+It only posts release requests. The current owner writes that
+leaf's `owner` word after arrival and before the next local phase,
+then wakes the new owner when the queue is not empty. Changing
+owner does not clear `present`. It skips while the process is
+paused, or while every local-phase time is under 1 ms. A leaf with
+a release already waiting is left alone. A leaf that changed owner,
+and each of its four neighbors, stays put for the next two
+decisions. A full adopt inbox leaves the owner unchanged and does
+not start that hold. One decision moves one donor to one receiver.
 
-The rules, in order, are these. Wait time above local-phase time
-on a cut moves the lighter side onto the heavier owner. The busiest
-worker, more than twice a lighter neighbor across a shared border,
-gives that neighbor about half the excess and stays at least as
-busy. A busy branch whose owner shares no border with a lighter
-worker may move, as a whole branch, onto a worker that owns
-nothing. A branch with fewer than two actors stays put. The move
-is a whole branch, or a connected strip along the shared border.
-The donor's remainder stays connected. An enclave is refused.
+A quiet server is one region: every leaf targets worker 0. The
+price of a face is the crossings in both directions plus the actors
+standing on both rims. A price of 1 is one crossing and nobody on
+the rim. Heavy leaves that share a face of price 2 or more, or a
+face with an actor on the rim, are one crowd. The coloring grows a
+region from each crowd. Empty faces are cheap, so two crowds meet
+in the gap and that seam is the cut. One crowd stays one region on
+worker 0, even when it sits inside a larger blob. A second region
+opens only when a cheap seam separates two crowds and some owner
+has at least 1 ms of busy load. The cap is sixteen regions. The
+gift is the heaviest connected piece on the border. A whole branch
+moves when it touches a receiver that already owns a leaf, or when
+the receiver owns nothing and every leaf of the branch is on that
+border. Equal weight keeps the piece that holds the lower leaf
+index. The donor's remainder stays connected. An empty remainder
+is allowed.
 
 `generate` returns a buffer. It does not write a file. The flush
 thread is started before the workers and is the only writer of
