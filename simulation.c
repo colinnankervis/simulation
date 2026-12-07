@@ -1199,6 +1199,7 @@ static void fill_fns(struct sim_fns *fns)
 	fns->use = ruleset6_use;
 	fns->note_enter = ruleset6_note_enter;
 	fns->apply_capability = ruleset6_apply_capability;
+	fns->capability_verb = ruleset6_capability_verb;
 	fns->drop_duplicate = ruleset6_drop_duplicate;
 	fns->take_scan = ruleset6_take_scan;
 	fns->request_full = ruleset6_request_full;
@@ -1211,6 +1212,13 @@ static void fill_fns(struct sim_fns *fns)
 	fns->cell_apply = ruleset6_cell_apply;
 	fns->cell_restore = ruleset6_cell_restore;
 	fns->cell_deny = ruleset6_cell_deny;
+	fns->entity_at = ruleset6_entity_at;
+	fns->entity_auth = ruleset6_entity_auth;
+	fns->entity_apply = ruleset6_entity_apply;
+	fns->entity_finish = ruleset6_entity_finish;
+	fns->entity_restore = ruleset6_entity_restore;
+	fns->entity_deny = ruleset6_entity_deny;
+	fns->entity_reap = ruleset6_entity_reap;
 	fns->entity_ids = ruleset6_entity_ids;
 	fns->face_actors = ruleset6_face_actors;
 }
