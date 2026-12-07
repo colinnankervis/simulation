@@ -1124,6 +1124,151 @@ static int cell_is(const struct sim_runtime *rt, uint32_t index, uint32_t src, u
 	return row.src == src && row.dst == dst && row.during_local == during && row.worker == worker;
 }
 
+static void set_suggestion(struct proto_control_region *region, int32_t x, int32_t y)
+{
+	region->session[0].enter.have_spawn = 1;
+	region->session[0].enter.world_x = x;
+	region->session[0].enter.world_y = y;
+	region->session[0].enter.spawn_len = 0;
+	memset(region->session[0].enter.spawn, 0, sizeof region->session[0].enter.spawn);
+}
+
+static int suggestion_window(struct sim_runtime *rt)
+{
+	return sim_runtime_present(rt, 6) && sim_runtime_present(rt, 5) &&
+	       sim_runtime_present(rt, 2) && sim_runtime_present(rt, 1);
+}
+
+/* World (400, 200) is leaf 6 local (0, 0). The suggestion plants
+ * there. A later login, including after LEAVE, stays on that cell.
+ */
+static void test_spawn_suggestion(void)
+{
+	struct sim_runtime_cfg cfg;
+	struct sim_runtime *rt = NULL;
+	struct proto_control_region *region;
+	const struct sim_ruleset *rs = sim_ruleset6_export();
+	char dir[PATH_MAX];
+	int queue_fd = -1;
+	int scaffold_fd = -1;
+	int64_t deadline;
+	uint32_t gen = 0;
+	uint32_t i;
+	uint32_t keep[4] = { 1u, 2u, 5u, 6u };
+
+	fprintf(stderr, "spawn\n");
+	memset(&cfg, 0, sizeof cfg);
+	if (rs == NULL || rs->set_persist == NULL) {
+		fail("spawn export");
+		return;
+	}
+	if (make_store(dir, sizeof dir, "sim-spawn") != 0 || write_scaffold(dir) != 0 ||
+	    open_pair(&queue_fd, &scaffold_fd) != 0) {
+		fail("spawn store");
+		if (queue_fd >= 0)
+			close(queue_fd);
+		if (scaffold_fd >= 0)
+			close(scaffold_fd);
+		return;
+	}
+	region = new_region();
+	if (region == NULL) {
+		fail("spawn region");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	cfg.store_dir = dir;
+	cfg.scaffold_fd = scaffold_fd;
+	cfg.queue_fd = queue_fd;
+	cfg.region = region;
+	cfg.flush_on = 0;
+	cfg.note = note_line;
+	ruleset_fns(&cfg.fns);
+	rt = sim_runtime_open(&cfg);
+	if (rt == NULL) {
+		fail("spawn open");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	if (sim_runtime_start(rt) != 0) {
+		fail("spawn start");
+		goto out;
+	}
+	set_suggestion(region, 400, 200);
+	push_cmd(rt, 0, 1, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0, "push suggested ENTER");
+	deadline = now_ms() + 60000;
+	while (now_ms() < deadline && (!actor_at(rt, 6, 0, 0) || !suggestion_window(rt)))
+		usleep(20000);
+	if (!actor_at(rt, 6, 0, 0)) {
+		fail("suggestion plants leaf 6 local (0,0)");
+		goto out;
+	}
+	expect(suggestion_window(rt), "suggestion window is leaves 6, 5, 2, and 1");
+	for (i = 0; i < SIM_LEAVES; i++) {
+		uint32_t k;
+		int keep_leaf = 0;
+
+		for (k = 0; k < 4u; k++) {
+			if (keep[k] == i)
+				keep_leaf = 1;
+		}
+		if (!keep_leaf)
+			expect(sim_runtime_present(rt, i) == 0u, "suggestion leaves the other leaves absent");
+	}
+	gen = sim_runtime_gen_calls(rt);
+	expect(gen >= 4u, "suggestion generates the four window leaves");
+	set_suggestion(region, 0, 0);
+	push_cmd(rt, 0, 2, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0, "push second ENTER");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !sim_test_result_ok(rt, 6, 2, 42))
+		usleep(20000);
+	expect(sim_test_result_ok(rt, 6, 2, 42), "second ENTER stays on leaf 6");
+	expect(actor_at(rt, 6, 0, 0), "second suggestion does not move the body");
+	expect(sim_runtime_present(rt, 0) == 0u, "second suggestion does not install leaf 0");
+	expect(sim_runtime_gen_calls(rt) == gen, "second ENTER does not generate");
+	rs->set_persist(0);
+	push_cmd(rt, 6, 3, (uint16_t)PROTO_ACTION_LEAVE, 0, 0, 0, "push LEAVE with flush off");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !sim_test_result_ok(rt, 6, 3, 42))
+		usleep(20000);
+	expect(sim_test_result_ok(rt, 6, 3, 42), "LEAVE with flush off records OK");
+	expect(actor_at(rt, 6, 0, 0), "LEAVE with flush off keeps the body");
+	set_suggestion(region, 100, 100);
+	push_cmd(rt, 0, 4, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0, "push ENTER after flush-off LEAVE");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !sim_test_result_ok(rt, 6, 4, 42))
+		usleep(20000);
+	expect(sim_test_result_ok(rt, 6, 4, 42), "ENTER after flush-off LEAVE stays on leaf 6");
+	expect(actor_at(rt, 6, 0, 0), "flush-off LEAVE does not plant again");
+	rs->set_persist(1);
+	push_cmd(rt, 6, 5, (uint16_t)PROTO_ACTION_LEAVE, 0, 0, 0, "push LEAVE with flush on");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !sim_test_result_ok(rt, 6, 5, 42))
+		usleep(20000);
+	expect(sim_test_result_ok(rt, 6, 5, 42), "LEAVE with flush on records OK");
+	expect(actor_at(rt, 6, 0, 0), "LEAVE with flush on keeps the body");
+	set_suggestion(region, 0, 0);
+	push_cmd(rt, 0, 6, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0, "push ENTER after flush-on LEAVE");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !sim_test_result_ok(rt, 6, 6, 42))
+		usleep(20000);
+	expect(sim_test_result_ok(rt, 6, 6, 42), "ENTER after flush-on LEAVE stays on leaf 6");
+	expect(actor_at(rt, 6, 0, 0), "flush-on LEAVE does not plant again");
+	expect(sim_runtime_gen_calls(rt) == gen, "later logins do not generate");
+	expect(sim_runtime_present(rt, 0) == 0u, "leaf 0 stays absent");
+out:
+	if (rt != NULL)
+		sim_runtime_shutdown(rt);
+	expect(leaf_names_empty(dir), "flush=off leaves the spawn directory empty");
+	if (queue_fd >= 0)
+		close(queue_fd);
+	if (scaffold_fd >= 0)
+		close(scaffold_fd);
+	rs->set_persist(0);
+}
+
 /* Pause republishes every present leaf once. A later scan on the
  * game master's leaf does not publish the idle neighbor again.
  * Create, and a drop onto an occupied foreign cell, use world
@@ -1396,6 +1541,7 @@ int main(void)
 	test_phase();
 	test_nine();
 	test_empty();
+	test_spawn_suggestion();
 	test_pause_route();
 	if (g_fail != 0) {
 		fprintf(stderr, "scaffold_test %d failed\n", g_fail);
