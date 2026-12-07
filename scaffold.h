@@ -19,7 +19,8 @@
 #define SIM_LEAVES 16
 #define SIM_WORKERS PROTO_SCAFFOLD_WORKERS
 _Static_assert(SIM_WORKERS == PROTO_SCAFFOLD_WORKERS, "worker cap");
-#define SIM_SPAWN_LEAF 6
+/* Empty ENTER. Local (0, 0) of this leaf is world (0, 0). */
+#define SIM_SPAWN_LEAF 0
 
 struct sim_runtime;
 
