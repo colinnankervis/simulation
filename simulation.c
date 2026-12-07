@@ -1206,6 +1206,12 @@ static void fill_fns(struct sim_fns *fns)
 	fns->detach = ruleset6_detach;
 	fns->attach = ruleset6_attach;
 	fns->clock = ruleset6_clock;
+	fns->note_crossed = ruleset6_note_crossed;
+	fns->cell_auth = ruleset6_cell_auth;
+	fns->cell_apply = ruleset6_cell_apply;
+	fns->cell_restore = ruleset6_cell_restore;
+	fns->cell_deny = ruleset6_cell_deny;
+	fns->entity_ids = ruleset6_entity_ids;
 }
 
 int main(int argc, char **argv)

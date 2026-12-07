@@ -6,6 +6,8 @@
 
 #include "scaffold.h"
 
+#include "sim_event.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -601,6 +603,13 @@ static void ruleset_fns(struct sim_fns *fns)
 	fns->detach = ruleset6_detach;
 	fns->attach = ruleset6_attach;
 	fns->set_persist = rs->set_persist;
+	fns->clock = ruleset6_clock;
+	fns->note_crossed = ruleset6_note_crossed;
+	fns->cell_auth = ruleset6_cell_auth;
+	fns->cell_apply = ruleset6_cell_apply;
+	fns->cell_restore = ruleset6_cell_restore;
+	fns->cell_deny = ruleset6_cell_deny;
+	fns->entity_ids = ruleset6_entity_ids;
 }
 
 static int plains_store(unsigned char **bytes, size_t *nbytes)
@@ -671,6 +680,37 @@ static int leaf_names_empty(const char *dir)
 	return 1;
 }
 
+static int access_leaf(const char *dir, uint32_t index)
+{
+	char path[PATH_MAX];
+	int n;
+
+	n = snprintf(path, sizeof path, "%s/leaf/%u.str", dir, index);
+	if (n < 0 || (size_t)n >= sizeof path)
+		return -1;
+	return access(path, R_OK);
+}
+
+static int stable_tick(struct sim_runtime *rt, uint32_t leaf, uint64_t *out)
+{
+	int64_t deadline = now_ms() + 2000;
+	uint64_t a = 0;
+	uint64_t b = 0;
+
+	while (now_ms() < deadline) {
+		if (sim_test_leaf_clock(rt, leaf, &a) != 0)
+			return -1;
+		usleep(20000);
+		if (sim_test_leaf_clock(rt, leaf, &b) != 0)
+			return -1;
+		if (a == b) {
+			*out = b;
+			return 0;
+		}
+	}
+	return -1;
+}
+
 static void test_nine(void)
 {
 	struct sim_runtime_cfg cfg;
@@ -686,7 +726,10 @@ static void test_nine(void)
 	int64_t deadline;
 	uint32_t baked[9] = { 1u, 2u, 3u, 5u, 6u, 7u, 9u, 10u, 11u };
 	uint32_t withheld[7] = { 0u, 4u, 8u, 12u, 13u, 14u, 15u };
+	uint64_t idle_tick = 0;
+	uint64_t tick_after = 0;
 	uint32_t i;
+	int idle_ok = 0;
 	int n;
 
 	fprintf(stderr, "nine\n");
@@ -752,16 +795,65 @@ static void test_nine(void)
 	while (now_ms() < deadline && !actor_at(rt, 5, SIM_SIDE - 1, 0))
 		usleep(20000);
 	expect(actor_at(rt, 5, SIM_SIDE - 1, 0), "west step arrives on leaf 5");
-	n = snprintf(path, sizeof path, "%s/leaf/4.str", dir);
+	/* The body is on leaf 5 before leaf 6's close projects the OK. */
+	deadline = now_ms() + 2000;
+	while (now_ms() < deadline && !sim_test_result_ok(rt, 6, 2, 42))
+		usleep(20000);
+	expect(sim_test_result_ok(rt, 6, 2, 42), "west crossing records OK on leaf 6");
+	expect(sim_runtime_gen_calls(rt) == 0u, "east-edge window stays on baked leaves");
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 42;
+	slot.action_id = (uint16_t)PROTO_ACTION_S;
+	slot.seq = 3;
+	expect(sim_test_push(rt, 5, &slot) == 0, "push south step");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !actor_at(rt, 1, SIM_SIDE - 1, SIM_SIDE - 1))
+		usleep(20000);
+	expect(actor_at(rt, 1, SIM_SIDE - 1, SIM_SIDE - 1), "south step arrives on leaf 1");
+	/* Leaf 5 shares this worker and is now idle. One wave applies
+	 * one command per actor, so each step waits out the last.
+	 */
+	if (stable_tick(rt, 5, &idle_tick) != 0)
+		fail("leaf 5 clock settles after the crossing");
+	else
+		idle_ok = 1;
+	for (i = 0; i < 196u; i++) {
+		int32_t want_x = (int32_t)SIM_SIDE - 1 - (int32_t)i - 1;
+
+		memset(&slot, 0, sizeof slot);
+		slot.actor_id = 42;
+		slot.action_id = (uint16_t)PROTO_ACTION_A;
+		slot.seq = 4u + i;
+		if (sim_test_push(rt, 1, &slot) != 0) {
+			fail("push west along the north edge");
+			break;
+		}
+		deadline = now_ms() + 2000;
+		while (now_ms() < deadline && !actor_at(rt, 1, want_x, (int32_t)SIM_SIDE - 1))
+			usleep(1000);
+		if (!actor_at(rt, 1, want_x, (int32_t)SIM_SIDE - 1)) {
+			fail("west step along the north edge");
+			break;
+		}
+	}
 	deadline = now_ms() + 30000;
 	while (now_ms() < deadline &&
-	       (sim_runtime_present(rt, 4) == 0u || n < 0 || access(path, R_OK) != 0))
+	       (sim_runtime_present(rt, 0) == 0u || sim_runtime_present(rt, 4) == 0u ||
+		access_leaf(dir, 0) != 0 || access_leaf(dir, 4) != 0))
 		usleep(20000);
-	expect(sim_runtime_present(rt, 4) == 1u, "admitting on leaf 5 installs leaf 4");
-	expect(n > 0 && access(path, R_OK) == 0, "flush writes leaf/4.str");
-	expect(sim_runtime_gen_calls(rt) == 1u, "only the absent neighbor is generated");
+	expect(actor_at(rt, 1, 3, SIM_SIDE - 1), "window reaches the west edge");
+	expect(sim_runtime_present(rt, 0) == 1u, "west edge installs leaf 0");
+	expect(sim_runtime_present(rt, 4) == 1u, "corner installs leaf 4");
+	expect(access_leaf(dir, 0) == 0 && access_leaf(dir, 4) == 0, "flush writes the new leaves");
+	expect(sim_runtime_gen_calls(rt) == 2u, "only the two covered leaves are generated");
+	if (idle_ok) {
+		if (sim_test_leaf_clock(rt, 5, &tick_after) != 0)
+			fail("leaf 5 clock");
+		else
+			expect(tick_after == idle_tick, "idle leaf 5 is not closed by the walk");
+	}
 	for (i = 0; i < 7u; i++) {
-		if (withheld[i] == 4u)
+		if (withheld[i] == 0u || withheld[i] == 4u)
 			continue;
 		expect(sim_runtime_present(rt, withheld[i]) == 0u, "other withheld leaves stay absent");
 	}
@@ -770,11 +862,10 @@ static void test_nine(void)
 	close(scaffold_fd);
 }
 
-static int five_present(struct sim_runtime *rt)
+static int window_present(struct sim_runtime *rt)
 {
 	return sim_runtime_present(rt, 6) && sim_runtime_present(rt, 5) &&
-	       sim_runtime_present(rt, 2) && sim_runtime_present(rt, 7) &&
-	       sim_runtime_present(rt, 10);
+	       sim_runtime_present(rt, 2) && sim_runtime_present(rt, 1);
 }
 
 static void test_empty(void)
@@ -787,7 +878,7 @@ static void test_empty(void)
 	int scaffold_fd = -1;
 	int64_t deadline;
 	uint32_t i;
-	uint32_t keep[5] = { 2u, 5u, 6u, 7u, 10u };
+	uint32_t keep[4] = { 1u, 2u, 5u, 6u };
 	int keep_leaf;
 
 	fprintf(stderr, "empty\n");
@@ -825,17 +916,17 @@ static void test_empty(void)
 	expect(sim_runtime_gen_calls(rt) == 0u, "empty start still has no generate");
 	push_enter(rt, 0);
 	deadline = now_ms() + 60000;
-	while (now_ms() < deadline && (!actor_at(rt, 6, 0, 0) || !five_present(rt)))
+	while (now_ms() < deadline && (!actor_at(rt, 6, 0, 0) || !window_present(rt)))
 		usleep(20000);
 	if (!actor_at(rt, 6, 0, 0))
 		fail("empty ENTER generates leaf 6 at local (0,0)");
-	expect(five_present(rt), "ENTER posts leaf 6 and its four neighbors");
-	expect(sim_runtime_gen_calls(rt) >= 5u, "generate ran for the spawned leaf and its neighbors");
+	expect(window_present(rt), "ENTER posts the spawn window, including the diagonal");
+	expect(sim_runtime_gen_calls(rt) >= 4u, "generate ran for the spawn leaf and its window");
 	for (i = 0; i < SIM_LEAVES; i++) {
 		uint32_t k;
 
 		keep_leaf = 0;
-		for (k = 0; k < 5u; k++) {
+		for (k = 0; k < 4u; k++) {
 			if (keep[k] == i)
 				keep_leaf = 1;
 		}
@@ -846,6 +937,274 @@ static void test_empty(void)
 	expect(leaf_names_empty(dir), "flush=off leaves the leaf directory empty");
 	close(queue_fd);
 	close(scaffold_fd);
+}
+
+static void push_cmd(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint16_t action,
+		     int32_t x, int32_t y, uint64_t target, const char *what)
+{
+	struct proto_action slot;
+
+	memset(&slot, 0, sizeof slot);
+	slot.actor_id = 42;
+	slot.seq = seq;
+	slot.action_id = action;
+	slot.x = x;
+	slot.y = y;
+	slot.target_id = target;
+	expect(sim_test_push(rt, leaf, &slot) == 0, what);
+}
+
+static int cell_is(const struct sim_runtime *rt, uint32_t index, uint32_t src, uint32_t dst,
+		   uint32_t during, uint32_t worker)
+{
+	struct sim_cell_trace row;
+
+	if (sim_test_cell_at(rt, index, &row) != 0)
+		return 0;
+	return row.src == src && row.dst == dst && row.during_local == during && row.worker == worker;
+}
+
+/* Pause republishes every present leaf once. A later scan on the
+ * game master's leaf does not publish the idle neighbor again.
+ * Create, and a drop onto an occupied foreign cell, use world
+ * coordinates. Leaf 6 local (199,199) is world (599,399).
+ */
+static void test_pause_route(void)
+{
+	struct sim_runtime_cfg cfg;
+	struct sim_runtime *rt = NULL;
+	struct proto_control_region *region;
+	const struct sim_ruleset *rs = sim_ruleset6_export();
+	unsigned char *bytes = NULL;
+	size_t nbytes = 0;
+	char dir[PATH_MAX];
+	char path[PATH_MAX];
+	char spawn[64];
+	int queue_fd = -1;
+	int scaffold_fd = -1;
+	int armed = 0;
+	int64_t deadline;
+	uint32_t baked[4] = { 6u, 7u, 10u, 11u };
+	uint32_t paused_seq = 0;
+	uint32_t later_seq = 0;
+	uint32_t traced = 0;
+	uint64_t meat = 0;
+	uint64_t east_id = 0;
+	uint64_t north_id = 0;
+	uint32_t found = 0;
+	uint32_t i;
+	int n;
+	const int32_t local_x = (int32_t)SIM_SIDE - 1;
+	const int32_t local_y = (int32_t)SIM_SIDE - 1;
+	const int32_t world_x = 2 * (int32_t)SIM_SIDE + local_x;
+	const int32_t world_y = (int32_t)SIM_SIDE + local_y;
+
+	fprintf(stderr, "pause route\n");
+	memset(&cfg, 0, sizeof cfg);
+	if (rs == NULL || rs->set_persist == NULL) {
+		fail("pause route export");
+		return;
+	}
+	if (make_store(dir, sizeof dir, "sim-pause-route") != 0 || write_scaffold(dir) != 0 ||
+	    plains_store(&bytes, &nbytes) != 0 || open_pair(&queue_fd, &scaffold_fd) != 0) {
+		fail("pause route store");
+		free(bytes);
+		if (queue_fd >= 0)
+			close(queue_fd);
+		if (scaffold_fd >= 0)
+			close(scaffold_fd);
+		return;
+	}
+	for (i = 0; i < 4u; i++) {
+		n = snprintf(path, sizeof path, "%s/leaf/%u.str", dir, baked[i]);
+		if (n < 0 || (size_t)n >= sizeof path || write_all(path, bytes, nbytes) != 0) {
+			fail("pause route leaf file");
+			free(bytes);
+			close(queue_fd);
+			close(scaffold_fd);
+			return;
+		}
+	}
+	free(bytes);
+	bytes = NULL;
+	region = new_region();
+	if (region == NULL) {
+		fail("pause route region");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	n = snprintf(spawn, sizeof spawn, "x:%d y:%d", local_x, local_y);
+	if (n < 0 || (size_t)n >= sizeof spawn) {
+		fail("pause route spawn");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	region->session[0].enter.reserved0 = (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+	region->session[0].enter.spawn_len = (uint16_t)n;
+	memcpy(region->session[0].enter.spawn, spawn, (size_t)n);
+	cfg.store_dir = dir;
+	cfg.scaffold_fd = scaffold_fd;
+	cfg.queue_fd = queue_fd;
+	cfg.region = region;
+	cfg.flush_on = 0;
+	cfg.note = note_line;
+	ruleset_fns(&cfg.fns);
+	rt = sim_runtime_open(&cfg);
+	if (rt == NULL) {
+		fail("pause route open");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	rs->set_persist(4);
+	armed = 1;
+	if (sim_runtime_start(rt) != 0) {
+		fail("pause route start");
+		goto out;
+	}
+	push_cmd(rt, 6, 1, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0, "push corner ENTER");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !actor_at(rt, 6, local_x, local_y))
+		usleep(20000);
+	if (!actor_at(rt, 6, local_x, local_y)) {
+		fail("ENTER lands at leaf 6 local (199,199)");
+		goto out;
+	}
+	push_cmd(rt, 6, 2, (uint16_t)PROTO_ACTION_PAUSE, 0, 0, 0, "push pause");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline &&
+	       (sim_test_flags(rt, 10, &paused_seq) != 0 ||
+		(paused_seq & (uint32_t)PROTO_MAP_PAUSED) == 0))
+		usleep(20000);
+	if (sim_test_flags(rt, 10, &paused_seq) != 0 ||
+	    (paused_seq & (uint32_t)PROTO_MAP_PAUSED) == 0) {
+		fail("pause closes leaf 10");
+		goto out;
+	}
+	if (sim_test_sequence(rt, 10, &paused_seq) != 0) {
+		fail("leaf 10 sequence");
+		goto out;
+	}
+	push_cmd(rt, 6, 3, (uint16_t)PROTO_ACTION_SCAN, world_x, world_y, 0, "push scan");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !sim_test_result_is(rt, 6, 3, 42, (uint16_t)PROTO_RESULT_OK))
+		usleep(20000);
+	expect(sim_test_result_is(rt, 6, 3, 42, (uint16_t)PROTO_RESULT_OK),
+	       "scan of the body cell records OK");
+	expect(sim_test_sequence(rt, 10, &later_seq) == 0 && later_seq == paused_seq,
+	       "scan does not publish leaf 10 again");
+	push_cmd(rt, 6, 4, (uint16_t)PROTO_ACTION_UNPAUSE, 0, 0, 0, "push unpause");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline) {
+		uint32_t flags = 0;
+
+		if (sim_test_flags(rt, 10, &flags) == 0 &&
+		    (flags & (uint32_t)PROTO_MAP_PAUSED) == 0)
+			break;
+		usleep(20000);
+	}
+	{
+		uint32_t flags = 0;
+
+		if (sim_test_flags(rt, 10, &flags) != 0 ||
+		    (flags & (uint32_t)PROTO_MAP_PAUSED) != 0) {
+			fail("unpause clears leaf 10");
+			goto out;
+		}
+	}
+	push_cmd(rt, 6, 5, (uint16_t)PROTO_ACTION_CREATE, world_x + 1, world_y, RULESET6_KIND_HALL,
+		 "push east hall");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline &&
+	       !sim_test_kind_at(rt, 7, RULESET6_KIND_HALL, 0, local_y, NULL))
+		usleep(20000);
+	expect(sim_test_kind_at(rt, 7, RULESET6_KIND_HALL, 0, local_y, NULL),
+	       "east hall is leaf 7 local (0,199)");
+	expect(cell_is(rt, 0, 6, 7, 1, 0), "east create runs on the owner");
+	push_cmd(rt, 6, 6, (uint16_t)PROTO_ACTION_CREATE, world_x, world_y + 1, RULESET6_KIND_HALL,
+		 "push north hall");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline &&
+	       !sim_test_kind_at(rt, 10, RULESET6_KIND_HALL, local_x, 0, NULL))
+		usleep(20000);
+	expect(sim_test_kind_at(rt, 10, RULESET6_KIND_HALL, local_x, 0, NULL),
+	       "north hall is leaf 10 local (199,0)");
+	expect(cell_is(rt, 1, 6, 10, 0, 1), "north create runs on the other owner");
+	expect(sim_test_cell_count(rt) == 2u, "two cell applies");
+	traced = sim_test_cell_count(rt);
+	push_cmd(rt, 6, 7, (uint16_t)PROTO_ACTION_CREATE, world_x, world_y + 11, RULESET6_KIND_HALL,
+		 "push far hall");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline &&
+	       !sim_test_result_is(rt, 6, 7, 42, (uint16_t)PROTO_RESULT_NOT_AFFORDED))
+		usleep(20000);
+	expect(sim_test_result_is(rt, 6, 7, 42, (uint16_t)PROTO_RESULT_NOT_AFFORDED),
+	       "far create is not afforded");
+	expect(sim_test_cell_count(rt) == traced, "far create does not cross");
+	push_cmd(rt, 6, 8, (uint16_t)PROTO_ACTION_CREATE, world_x - 1, world_y, RULESET6_KIND_MEAT,
+		 "push neighbor meat");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline &&
+	       !sim_test_kind_at(rt, 6, RULESET6_KIND_MEAT, local_x - 1, local_y, &meat))
+		usleep(20000);
+	if (!sim_test_kind_at(rt, 6, RULESET6_KIND_MEAT, local_x - 1, local_y, &meat) || meat == 0) {
+		fail("meat is on the neighbor cell");
+		goto out;
+	}
+	expect(sim_test_cell_count(rt) == traced, "same-leaf create does not cross");
+	expect(sim_test_kind_at(rt, 7, RULESET6_KIND_HALL, 0, local_y, &east_id) && east_id != 0,
+	       "east hall id");
+	expect(sim_test_kind_at(rt, 10, RULESET6_KIND_HALL, local_x, 0, &north_id) && north_id != 0,
+	       "north hall id");
+	expect(east_id != north_id && east_id != meat && north_id != meat,
+	       "the three bodies have different ids");
+	expect(sim_test_entity_leaf(rt, east_id, &found) == 0 && found == 7u,
+	       "east hall is on leaf 7");
+	expect(sim_test_entity_leaf(rt, north_id, &found) == 0 && found == 10u,
+	       "north hall is on leaf 10");
+	expect(sim_test_entity_leaf(rt, meat, &found) == 0 && found == 6u, "meat is on leaf 6");
+	push_cmd(rt, 6, 9, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, meat, "push pickup");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !sim_test_carried(rt, 6, RULESET6_KIND_MEAT))
+		usleep(20000);
+	if (!sim_test_carried(rt, 6, RULESET6_KIND_MEAT)) {
+		if (sim_test_result_is(rt, 6, 9, 42, (uint16_t)PROTO_RESULT_NOT_AFFORDED))
+			fail("pickup not afforded");
+		else if (sim_test_result_is(rt, 6, 9, 42, (uint16_t)PROTO_RESULT_OK))
+			fail("pickup ok but the meat is not in the pack");
+		else
+			fail("pickup carries the meat");
+		goto out;
+	}
+	push_cmd(rt, 6, 10, (uint16_t)PROTO_ACTION_DROP, world_x, world_y + 1, meat,
+		 "push drop on the hall");
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline &&
+	       !sim_test_result_is(rt, 10, 10, 42, (uint16_t)PROTO_RESULT_NOT_AFFORDED))
+		usleep(20000);
+	if (!sim_test_result_is(rt, 10, 10, 42, (uint16_t)PROTO_RESULT_NOT_AFFORDED)) {
+		fail("occupied drop is not afforded on leaf 10");
+		goto out;
+	}
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !sim_test_carried(rt, 6, RULESET6_KIND_MEAT))
+		usleep(20000);
+	expect(sim_test_carried(rt, 6, RULESET6_KIND_MEAT), "the meat returns to the pack");
+	expect(sim_test_entity_leaf(rt, meat, &found) == 0 && found == 6u,
+	       "restored meat stays on leaf 6");
+	expect(sim_test_cell_count(rt) == 3u, "the drop is the third cell apply");
+	expect(cell_is(rt, 2, 6, 10, 0, 1), "the drop runs on the other owner");
+out:
+	if (rt != NULL)
+		sim_runtime_shutdown(rt);
+	if (queue_fd >= 0)
+		close(queue_fd);
+	if (scaffold_fd >= 0)
+		close(scaffold_fd);
+	if (armed)
+		rs->set_persist(0);
 }
 
 int main(void)
@@ -862,6 +1221,7 @@ int main(void)
 	test_phase();
 	test_nine();
 	test_empty();
+	test_pause_route();
 	if (g_fail != 0) {
 		fprintf(stderr, "scaffold_test %d failed\n", g_fail);
 		return 1;
