@@ -1981,6 +1981,36 @@ static int route_cell(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 	return 1;
 }
 
+/* The player object id is recorded when the body is planted and
+ * moved when that body changes leaves. A missing row means this
+ * account has no body. A leaf that is not installed is ignored.
+ */
+static int player_object_leaf(struct sim_runtime *rt, uint64_t actor, uint32_t *leaf)
+{
+	uint64_t id;
+	uint32_t rows;
+	uint32_t i;
+	uint32_t found;
+
+	if (actor == 0 || actor >= PROTO_PLAYER_OBJECT_BASE || leaf == NULL)
+		return -1;
+	id = PROTO_PLAYER_OBJECT_BASE + actor;
+	rows = SIM_LEAVES * SIM_LEAF_ENTITIES;
+	found = SIM_LEAVES;
+	pthread_mutex_lock(&rt->entity_mu);
+	for (i = 0; i < rows; i++) {
+		if (rt->entity[i].id == id) {
+			found = rt->entity[i].leaf;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&rt->entity_mu);
+	if (found >= SIM_LEAVES || !rt->leaf[found].present || rt->leaf[found].world == NULL)
+		return -1;
+	*leaf = found;
+	return 0;
+}
+
 static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot,
 		      int session, uint64_t *waited)
 {
@@ -1989,6 +2019,7 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 	struct proto_action acted;
 	int have_enter = 0;
 	int have_cap = 0;
+	int spawn_kept = 0;
 	void *world;
 	int32_t x = 0;
 	int32_t y = 0;
@@ -2004,7 +2035,47 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 			pthread_mutex_unlock(&s->mu);
 		}
 	}
-	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER &&
+	/* A suggestion is a plant. An account that already has a body
+	 * is applied on that leaf and is not moved. The session annex
+	 * stays as communication wrote it. entered is the copy the
+	 * ruleset sees.
+	 */
+	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER && have_enter &&
+	    entered.have_spawn != 0) {
+		uint32_t home = 0;
+
+		if (player_object_leaf(rt, slot->actor_id, &home) == 0) {
+			if (home != leaf) {
+				push_slot(rt, home, slot);
+				return;
+			}
+			entered.have_spawn = 0;
+			spawn_kept = 1;
+		} else {
+			uint32_t dest = 0;
+			int32_t lx = 0;
+			int32_t ly = 0;
+
+			if (split_world(rt, entered.world_x, entered.world_y, &dest, &lx, &ly,
+					NULL) == 0) {
+				int n;
+
+				if (dest != leaf) {
+					push_slot(rt, dest, slot);
+					return;
+				}
+				n = snprintf(entered.spawn, sizeof entered.spawn, "x:%d y:%d", lx,
+					     ly);
+				if (n > 0 && (size_t)n < sizeof entered.spawn)
+					entered.spawn_len = (uint16_t)n;
+				else
+					entered.spawn_len = 0;
+				entered.have_spawn = 0;
+				spawn_kept = 1;
+			}
+		}
+	}
+	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER && !spawn_kept &&
 	    (!have_enter || entered.spawn_len == 0) && leaf != SIM_SPAWN_LEAF) {
 		push_slot(rt, SIM_SPAWN_LEAF, slot);
 		return;

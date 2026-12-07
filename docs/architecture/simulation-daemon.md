@@ -240,18 +240,26 @@ that flag. Registering those predicates does not change the
 layout. `legal_actions` reads the published block and returns
 ids that have a target, in registration order.
 
-ENTER creates the player on the first enterable cell of the leaf
-the command was admitted on, designation 30, name `player`, and
-stores the account component, including an empty inventory. An
-ENTER with spawn length 0 is admitted on leaf 0. The worker copies
-`session.enter` under the session mutex when the dequeued slot is
-ENTER, passes it to `ruleset6_note_enter`, applies the slot, and
-then clears that copy. A spawn length of 0 uses the first enterable
-cell inside that leaf. Otherwise
-the string is exactly `x:<int> y:<int>`, one space, an optional
+ENTER creates the player on an enterable cell, designation 30,
+name `player`, and stores the account component, including an
+empty inventory. Communication posts an ENTER whose spawn length
+is 0 on leaf 0, including one that carries a world suggestion.
+The worker copies `session.enter` under the session mutex when
+the dequeued slot is ENTER. `have_spawn` 1 and no existing body
+wraps `world_x` and `world_y` onto the 800 square and applies the
+command on that leaf. The copy then holds the local string
+`x:<int> y:<int>`, and `have_spawn` is clear on that copy. The
+session annex is left unchanged for the hop. An account that
+already has a body is applied on that body's leaf and is not
+moved. A spawn length of 0 and no suggestion uses the first
+enterable cell of leaf 0. A spawn length above 0 with
+`have_spawn` clear stays on the leaf the command was admitted on.
+The string is exactly `x:<int> y:<int>`, one space, an optional
 minus, and no trailing bytes. A parse failure, a missing cell,
-water, mountain, or an occupied cell uses that same default, and
-the login still succeeds. The fallback does not log the string.
+water, mountain, or an occupied cell uses the first enterable
+cell of the leaf already chosen, and the login still succeeds.
+The fallback does not log the string. The worker passes that copy
+to `ruleset6_note_enter`, applies the slot, and then clears the copy.
 A new body receives health 100, thirst 0, and hunger 0, plus an
 identity component. The kind is player or agent from the annex.
 Any other annex kind, including 0 and `PROTO_IDENTITY_FAMILY`,
@@ -284,10 +292,12 @@ that account. When no such body
 exists, ENTER creates one. No tick
 and no rule reads health, thirst, or hunger.
 When the number of positioned players is already the actor-row
-cap, ENTER returns `FULL` and does not spawn. With `flush=off`,
-LEAVE destroys the player and the items still in its inventory.
-With `flush=on`, LEAVE keeps the entity, so the next login finds
-the same account, the same object id, and designation 30 at the saved cell.
+cap, ENTER returns `FULL` and does not spawn. LEAVE keeps the
+player, the cell, the inventory, and the account, whether flush
+is on or off. The next login finds the same account, the same
+object id, and designation 30 at that cell. Flush does not decide
+LEAVE. With `flush=off`, a restart loads no leaf file, so the next
+login plants again. With `flush=on`, the file brings the body back.
 W, A, S, and D step one cell. The callback checks the published
 map. A destination that is not listed returns
 `PROTO_RESULT_NOT_AFFORDED` and does not move. A listed
