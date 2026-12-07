@@ -17,7 +17,8 @@
 #define SIM_SIDE 200
 #define SIM_WIDE 4
 #define SIM_LEAVES 16
-#define SIM_WORKERS 3
+#define SIM_WORKERS PROTO_SCAFFOLD_WORKERS
+_Static_assert(SIM_WORKERS == PROTO_SCAFFOLD_WORKERS, "worker cap");
 #define SIM_SPAWN_LEAF 6
 
 struct sim_runtime;
@@ -64,6 +65,10 @@ struct sim_fns {
 	 * A short cap returns -1.
 	 */
 	int (*entity_ids)(void *state, uint64_t *ids, uint32_t cap, uint32_t *n);
+	/* NULL leaves the rims at 0. count[0] north, [1] east,
+	 * [2] south, [3] west. A corner actor counts twice.
+	 */
+	void (*face_actors)(void *state, uint32_t count[4]);
 };
 
 struct sim_runtime_cfg {
@@ -91,6 +96,8 @@ struct sim_leaf_sample {
 	uint32_t owner;
 	/* Arrivals onto this leaf from N, E, S, W. */
 	uint32_t edge[4];
+	/* Actors standing on those rims. */
+	uint32_t face[4];
 };
 
 struct sim_decide_in {
@@ -100,6 +107,8 @@ struct sim_decide_in {
 	uint8_t released[SIM_LEAVES];
 	uint8_t release_waiting[SIM_LEAVES];
 	uint8_t adopt_full[SIM_WORKERS];
+	/* Decisions left before this leaf may move again. */
+	uint8_t hold[SIM_LEAVES];
 };
 
 struct sim_move {
@@ -150,12 +159,11 @@ static inline uint32_t sim_branch_of(uint32_t leaf)
 	return (sim_leaf_ly(leaf) / 2u) * 2u + (sim_leaf_lx(leaf) / 2u);
 }
 
-/* Cold start. Not a decide() result. Worker 2 owns nothing. */
+/* Cold start. Not a decide() result. Every leaf is worker 0. */
 static inline uint32_t sim_cold_owner(uint32_t leaf)
 {
-	uint32_t branch = sim_branch_of(leaf);
-
-	return branch <= 1u ? 0u : 1u;
+	(void)leaf;
+	return 0u;
 }
 
 int sim_decide(const struct sim_decide_in *in, struct sim_decide_out *out);
