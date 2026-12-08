@@ -6,6 +6,7 @@
  */
 
 #include "scaffold.h"
+#include "world_step.h"
 
 #include "sim_event.h"
 
@@ -2116,6 +2117,298 @@ out:
 	rs->set_persist(0);
 }
 
+struct step_paint {
+	int present[SIM_LEAVES];
+	struct {
+		uint32_t leaf;
+		int32_t x;
+		int32_t y;
+	} block[256];
+	int nblock;
+	int generated;
+	int saw_leaf3;
+};
+
+static int paint_present(void *ud, uint32_t leaf)
+{
+	struct step_paint *paint = ud;
+
+	if (leaf == 3u)
+		paint->saw_leaf3++;
+	if (leaf >= SIM_LEAVES)
+		return 0;
+	return paint->present[leaf];
+}
+
+static int paint_enterable(void *ud, uint32_t leaf, int32_t x, int32_t y)
+{
+	struct step_paint *paint = ud;
+	int i;
+
+	if (leaf >= SIM_LEAVES || !paint->present[leaf])
+		return 0;
+	for (i = 0; i < paint->nblock; i++) {
+		if (paint->block[i].leaf == leaf && paint->block[i].x == x && paint->block[i].y == y)
+			return 0;
+	}
+	return 1;
+}
+
+static void block_cell(struct step_paint *paint, uint32_t leaf, int32_t x, int32_t y)
+{
+	if (paint->nblock >= (int)(sizeof paint->block / sizeof paint->block[0])) {
+		fail("block list full");
+		return;
+	}
+	paint->block[paint->nblock].leaf = leaf;
+	paint->block[paint->nblock].x = x;
+	paint->block[paint->nblock].y = y;
+	paint->nblock++;
+}
+
+static void expect_step(const struct world_step_query *query, int32_t bx, int32_t by, int32_t gx,
+			int32_t gy, int want_rc, uint16_t want_act, const char *msg)
+{
+	uint16_t act = 0;
+	int rc = world_step(query, bx, by, gx, gy, &act);
+
+	if (rc != want_rc || (want_rc == 0 && act != want_act)) {
+		fprintf(stderr, "  rc %d act %u\n", rc, (unsigned)act);
+		fail(msg);
+	}
+}
+
+static void test_world_step_pure(void)
+{
+	struct step_paint paint;
+	struct world_step_query query;
+	int32_t y;
+
+	fprintf(stderr, "world step\n");
+	memset(&paint, 0, sizeof paint);
+	memset(&query, 0, sizeof query);
+	query.leaf_present = paint_present;
+	query.enterable = paint_enterable;
+	query.ud = &paint;
+	query.side = (int32_t)SIM_SIDE;
+	query.wide = (int32_t)SIM_WIDE;
+	paint.present[0] = 1;
+	expect_step(&query, 10, 10, 14, 10, 0, (uint16_t)PROTO_ACTION_D, "open walk steps east");
+	expect_step(&query, 10, 10, 11, 10, 1, 0, "one cell east is already adjacent");
+	expect_step(&query, 0, 0, 799, 799, 1, 0, "torus corner is already adjacent");
+	expect_step(&query, 10, 10, 12, 12, 0, (uint16_t)PROTO_ACTION_W,
+		    "equal cross-track keeps north");
+	expect_step(&query, 10, 10, 14, 12, 0, (uint16_t)PROTO_ACTION_D,
+		    "smaller cross-track keeps east");
+
+	/* The column immediately east of the body is water except one
+	 * cell north. East is not a shortest step, so the first step is north.
+	 */
+	for (y = 0; y < (int32_t)SIM_SIDE; y++) {
+		if (y == 11)
+			continue;
+		block_cell(&paint, 0, 11, y);
+	}
+	expect_step(&query, 10, 10, 14, 10, 0, (uint16_t)PROTO_ACTION_W,
+		    "gap one cell north steps north");
+
+	/* A wall on x=2 would leave (1,199) on a shortest path, and the
+	 * smaller cross-track would stay on the leaf. The wall is the
+	 * adjacent column, so the first step leaves onto leaf 4.
+	 */
+	memset(&paint, 0, sizeof paint);
+	paint.present[0] = 1;
+	paint.present[4] = 1;
+	for (y = 0; y < (int32_t)SIM_SIDE; y++)
+		block_cell(&paint, 0, 1, y);
+	expect_step(&query, 0, (int32_t)SIM_SIDE - 1, 4, (int32_t)SIM_SIDE - 1, 0,
+		    (uint16_t)PROTO_ACTION_W, "sealed column steps north off the leaf");
+
+	/* Leaf 3, west of leaf 0, is absent. The goal sits on leaf 2.
+	 * leaf_present is not generate.
+	 */
+	memset(&paint, 0, sizeof paint);
+	paint.present[0] = 1;
+	paint.present[2] = 1;
+	expect_step(&query, 10, 10, 599, 10, 0, (uint16_t)PROTO_ACTION_A,
+		    "absent corridor steps west");
+	expect(paint.generated == 0, "absent corridor does not generate");
+	expect(paint.saw_leaf3 > 0, "absent corridor asks whether leaf 3 is present");
+
+	memset(&paint, 0, sizeof paint);
+	paint.present[0] = 1;
+	for (y = 9; y <= 11; y++) {
+		int32_t x;
+
+		for (x = 13; x <= 15; x++) {
+			if (x == 14 && y == 10)
+				continue;
+			block_cell(&paint, 0, x, y);
+		}
+	}
+	expect_step(&query, 10, 10, 14, 10, 2, 0, "a water ring has no step");
+}
+
+/* World (798,10) is leaf x 3, not leaf 15. Leaf 15 is origin (600,600).
+ * One west step from (0,10) lands on leaf 3 local (199,10).
+ */
+static void test_world_move(int water)
+{
+	struct sim_runtime_cfg cfg;
+	struct sim_runtime *rt = NULL;
+	struct proto_control_region *region;
+	unsigned char *bytes = NULL;
+	size_t nbytes = 0;
+	char dir[PATH_MAX];
+	char path[PATH_MAX];
+	char placed[16];
+	char token[PROTO_RESUME_TOKEN_MAX + 1];
+	int queue_fd = -1;
+	int scaffold_fd = -1;
+	int64_t deadline;
+	uint32_t baked[2] = {0u, 3u};
+	uint64_t seq = 2;
+	uint64_t hall = 0;
+	uint32_t i;
+	int n;
+	int pn;
+
+	fprintf(stderr, water ? "world water\n" : "world move\n");
+	memset(&cfg, 0, sizeof cfg);
+	if (make_store(dir, sizeof dir, water ? "sim-world-water" : "sim-world-move") != 0 ||
+	    write_scaffold(dir) != 0 || plains_store(&bytes, &nbytes) != 0 ||
+	    open_pair(&queue_fd, &scaffold_fd) != 0) {
+		fail(water ? "world water store" : "world move store");
+		free(bytes);
+		if (queue_fd >= 0)
+			close(queue_fd);
+		if (scaffold_fd >= 0)
+			close(scaffold_fd);
+		return;
+	}
+	for (i = 0; i < 2u; i++) {
+		n = snprintf(path, sizeof path, "%s/leaf/%u.str", dir, baked[i]);
+		if (n < 0 || (size_t)n >= sizeof path || write_all(path, bytes, nbytes) != 0) {
+			fail(water ? "world water leaf" : "world move leaf");
+			free(bytes);
+			close(queue_fd);
+			close(scaffold_fd);
+			return;
+		}
+	}
+	free(bytes);
+	region = new_region();
+	if (region == NULL) {
+		fail(water ? "world water region" : "world move region");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	region->session[0].enter.reserved0 = (uint16_t)PROTO_ACCOUNT_GAME_MASTER;
+	pn = snprintf(placed, sizeof placed, "x:0 y:10");
+	if (pn < 0 || (size_t)pn >= sizeof placed) {
+		fail("spawn text");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	region->session[0].enter.spawn_len = (uint16_t)pn;
+	memcpy(region->session[0].enter.spawn, placed, (size_t)pn);
+	cfg.store_dir = dir;
+	cfg.scaffold_fd = scaffold_fd;
+	cfg.queue_fd = queue_fd;
+	cfg.region = region;
+	cfg.flush_on = 0;
+	cfg.note = note_line;
+	ruleset_fns(&cfg.fns);
+	rt = sim_runtime_open(&cfg);
+	if (rt == NULL) {
+		fail(water ? "world water open" : "world move open");
+		close(queue_fd);
+		close(scaffold_fd);
+		return;
+	}
+	if (sim_runtime_start(rt) != 0) {
+		fail(water ? "world water start" : "world move start");
+		goto out;
+	}
+	expect(sim_runtime_present(rt, 0) && sim_runtime_present(rt, 3),
+	       "baked leaves 0 and 3 are present");
+	push_enter(rt, 0);
+	deadline = now_ms() + 10000;
+	while (now_ms() < deadline && !actor_at(rt, 0, 0, 10))
+		usleep(20000);
+	if (!actor_at(rt, 0, 0, 10)) {
+		fail("ENTER lands at leaf 0 local (0,10)");
+		goto out;
+	}
+	if (water) {
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_MODIFY_TERRAIN, 799, 10,
+			 PROTO_TERRAIN_WATER, "paint the west landing water");
+		if (!wait_code(rt, 3, seq, (uint16_t)PROTO_RESULT_OK)) {
+			show_result(rt, 3, seq);
+			show_result(rt, 0, seq);
+			fail("water paint records OK on leaf 3");
+			goto out;
+		}
+		seq++;
+	}
+	push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 798, 10, RULESET6_KIND_HALL,
+		 "create the hall two cells west");
+	if (!wait_kind(rt, 3, RULESET6_KIND_HALL, 198, 10, &hall) || hall == 0) {
+		fail("hall is leaf 3 local (198,10)");
+		goto out;
+	}
+	seq++;
+	push_capability(rt, region, 0, seq, "move-to", hall, "push move-to");
+	if (water) {
+		deadline = now_ms() + 10000;
+		while (now_ms() < deadline && !actor_at(rt, 0, 0, 11))
+			usleep(20000);
+		if (!actor_at(rt, 0, 0, 11)) {
+			show_result(rt, 0, seq);
+			fail("water keeps the body on leaf 0 at (0,11)");
+			goto out;
+		}
+		expect(wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK),
+		       "water step records OK on leaf 0");
+	} else {
+		deadline = now_ms() + 10000;
+		while (now_ms() < deadline && !actor_at(rt, 3, (int32_t)SIM_SIDE - 1, 10))
+			usleep(20000);
+		if (!actor_at(rt, 3, (int32_t)SIM_SIDE - 1, 10)) {
+			show_result(rt, 0, seq);
+			fail("move-to lands on leaf 3 local (199,10)");
+			goto out;
+		}
+		if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK)) {
+			show_result(rt, 0, seq);
+			fail("crossing records OK on leaf 0");
+			goto out;
+		}
+		memset(token, 0, sizeof token);
+		expect(sim_test_result_token(rt, 0, seq, 42, token, sizeof token) == 1 &&
+			       strcmp(token, "border") == 0,
+		       "crossing token is border");
+		{
+			uint64_t stamped = 0;
+			uint64_t published = 0;
+
+			expect(sim_test_result_agent(rt, 0, seq, 42, &stamped) == 1 && stamped != 0,
+			       "crossing stamps a post-step agent version");
+			expect(sim_test_pub_agent(rt, 3, 42, &published) == 1 && published == stamped,
+			       "destination publishes that agent version");
+		}
+	}
+out:
+	if (rt != NULL)
+		sim_runtime_shutdown(rt);
+	if (queue_fd >= 0)
+		close(queue_fd);
+	if (scaffold_fd >= 0)
+		close(scaffold_fd);
+}
+
 int main(void)
 {
 	test_geometry();
@@ -2140,6 +2433,9 @@ int main(void)
 	test_spawn_suggestion();
 	test_pause_route();
 	test_entity_route();
+	test_world_step_pure();
+	test_world_move(0);
+	test_world_move(1);
 	if (g_fail != 0) {
 		fprintf(stderr, "scaffold_test %d failed\n", g_fail);
 		return 1;
