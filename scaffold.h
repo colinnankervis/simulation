@@ -64,10 +64,10 @@ struct sim_fns {
 	 * cell_apply returns -1 only when that drop was not placed.
 	 */
 	int (*cell_auth)(void *state, const struct proto_action *slot, int in_range,
-			 struct ruleset6_item *item);
+			 struct ruleset6_body *item);
 	int (*cell_apply)(void *state, const struct proto_action *slot,
-			  const struct ruleset6_item *item);
-	int (*cell_restore)(void *state, uint64_t actor_id, const struct ruleset6_item *item);
+			  const struct ruleset6_body *item);
+	int (*cell_restore)(void *state, uint64_t actor_id, const struct ruleset6_body *item);
 	void (*cell_deny)(void *state, const struct proto_action *slot);
 	/* NULL on a phase-machine stub. Harvest, deposit, withdraw,
 	 * and pickup. entity_at reads a positioned cell, or the
@@ -81,14 +81,14 @@ struct sim_fns {
 	int (*entity_at)(void *state, uint64_t object_id, int32_t *x, int32_t *y,
 			 uint32_t *kind, uint64_t *holder);
 	int (*entity_auth)(void *state, const struct proto_action *slot, int in_range,
-			   struct ruleset6_item *item);
+			   struct ruleset6_body *item);
 	int (*entity_apply)(void *state, const struct proto_action *slot,
-			    struct ruleset6_item *item, int32_t *cell_x, int32_t *cell_y,
+			    struct ruleset6_body *item, int32_t *cell_x, int32_t *cell_y,
 			    int32_t *undo_qty, uint64_t *holder, uint16_t *code);
 	int (*entity_finish)(void *state, const struct proto_action *slot,
-			     const struct ruleset6_item *item);
+			     const struct ruleset6_body *item);
 	int (*entity_restore)(void *state, const struct proto_action *slot,
-			      const struct ruleset6_item *item, int32_t cell_x, int32_t cell_y,
+			      const struct ruleset6_body *item, int32_t cell_x, int32_t cell_y,
 			      int32_t undo_qty, uint64_t holder);
 	void (*entity_deny)(void *state, const struct proto_action *slot, uint16_t code);
 	void (*entity_reap)(void *state, const struct proto_action *slot);

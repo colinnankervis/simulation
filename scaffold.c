@@ -55,7 +55,7 @@ struct cross_slot {
 	uint32_t src_owner;
 	struct ruleset6_body body;
 	struct proto_action action;
-	struct ruleset6_item item;
+	struct ruleset6_body item;
 	int ent_step;
 	uint16_t result_code;
 	int32_t undo_qty;
@@ -1595,8 +1595,19 @@ static int arrival_dir(uint32_t src, uint32_t dst)
 	return -1;
 }
 
+/* The table owns the pool after a successful copy. The caller must
+ * not release it. A failed hold leaves the pool with the caller.
+ */
+static void disown_body(struct ruleset6_body *body)
+{
+	if (body == NULL)
+		return;
+	body->node = NULL;
+	body->node_n = 0;
+}
+
 static int hold_cross(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t x, int32_t y,
-		      int32_t back_x, int32_t back_y, uint32_t src_owner, const struct ruleset6_body *body)
+		      int32_t back_x, int32_t back_y, uint32_t src_owner, struct ruleset6_body *body)
 {
 	uint32_t i;
 
@@ -1614,6 +1625,7 @@ static int hold_cross(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_
 		rt->cross[i].back_y = back_y;
 		rt->cross[i].src_owner = src_owner;
 		rt->cross[i].body = *body;
+		disown_body(body);
 		pthread_mutex_unlock(&rt->mu);
 		return 0;
 	}
@@ -1649,7 +1661,7 @@ static void mark_crosses_ready(struct sim_runtime *rt, const uint32_t *snap, uin
 }
 
 static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t x, int32_t y,
-		     int32_t back_x, int32_t back_y, const struct ruleset6_body *body, int during_local,
+		     int32_t back_x, int32_t back_y, struct ruleset6_body *body, int during_local,
 		     uint32_t src_owner, uint32_t src_phase)
 {
 	struct ruleset6_body land;
@@ -1662,6 +1674,7 @@ static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t
 		post_generate(rt, dst);
 		if (wait_present(rt, dst, NULL) != 0) {
 			ruleset6_cross_clear(rt->leaf[src].world);
+			ruleset6_body_release(body);
 			return -1;
 		}
 	}
@@ -1682,6 +1695,7 @@ static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t
 			}
 		}
 		ruleset6_cross_clear(rt->leaf[src].world);
+		ruleset6_body_release(body);
 		return -1;
 	}
 	dir = arrival_dir(src, dst);
@@ -1693,6 +1707,7 @@ static int do_attach(struct sim_runtime *rt, uint32_t src, uint32_t dst, int32_t
 	post_reach(rt, dst, x, y);
 	close_leaf(rt, dst);
 	refresh_entities(rt, dst);
+	ruleset6_body_release(body);
 	return 0;
 }
 
@@ -1795,7 +1810,7 @@ static void copy_scan(struct sim_runtime *rt, int session)
 }
 
 static int hold_cell(struct sim_runtime *rt, uint32_t src, uint32_t dst, int session,
-		     const struct proto_action *action, const struct ruleset6_item *item)
+		     const struct proto_action *action, struct ruleset6_body *item)
 {
 	uint32_t i;
 
@@ -1811,8 +1826,10 @@ static int hold_cell(struct sim_runtime *rt, uint32_t src, uint32_t dst, int ses
 		rt->cross[i].dst = dst;
 		rt->cross[i].src_owner = leaf_owner(rt, src);
 		rt->cross[i].action = *action;
-		if (item != NULL)
+		if (item != NULL) {
 			rt->cross[i].item = *item;
+			disown_body(item);
+		}
 		pthread_mutex_unlock(&rt->mu);
 		return 0;
 	}
@@ -1822,7 +1839,7 @@ static int hold_cell(struct sim_runtime *rt, uint32_t src, uint32_t dst, int ses
 }
 
 static int hold_restore(struct sim_runtime *rt, uint32_t src, const struct proto_action *action,
-			const struct ruleset6_item *item, int deny)
+			struct ruleset6_body *item, int deny)
 {
 	uint32_t i;
 	uint32_t owner;
@@ -1842,8 +1859,10 @@ static int hold_restore(struct sim_runtime *rt, uint32_t src, const struct proto
 		rt->cross[i].src_owner = owner;
 		if (action != NULL)
 			rt->cross[i].action = *action;
-		if (item != NULL)
+		if (item != NULL) {
 			rt->cross[i].item = *item;
+			disown_body(item);
+		}
 		pthread_mutex_unlock(&rt->mu);
 		wake_worker(rt, owner);
 		return 0;
@@ -1854,7 +1873,7 @@ static int hold_restore(struct sim_runtime *rt, uint32_t src, const struct proto
 }
 
 static void restore_source(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot,
-			   const struct ruleset6_item *item, int deny)
+			   const struct ruleset6_body *item, int deny)
 {
 	void *world = rt->leaf[leaf].world;
 
@@ -1868,31 +1887,36 @@ static void restore_source(struct sim_runtime *rt, uint32_t leaf, const struct p
 		rt->fns.cell_deny(world, slot);
 }
 
-static void do_restore(struct sim_runtime *rt, const struct cross_slot *slot)
+static void do_restore(struct sim_runtime *rt, struct cross_slot *slot)
 {
 	restore_source(rt, slot->dst, &slot->action, &slot->item, slot->deny);
+	ruleset6_body_release(&slot->item);
 	refresh_entities(rt, slot->dst);
 	if (rt->leaf[slot->dst].world != NULL)
 		close_leaf(rt, slot->dst);
 }
 
-static void do_cell(struct sim_runtime *rt, const struct cross_slot *slot, uint64_t *waited)
+static void do_cell(struct sim_runtime *rt, struct cross_slot *slot, uint64_t *waited)
 {
 	void *world;
 	int rc;
 
-	if (rt->fns.cell_apply == NULL)
+	if (rt->fns.cell_apply == NULL) {
+		ruleset6_body_release(&slot->item);
 		return;
+	}
 	if (!rt->leaf[slot->dst].present) {
 		post_generate(rt, slot->dst);
 		if (wait_present(rt, slot->dst, waited) != 0) {
-			hold_restore(rt, slot->src, &slot->action, &slot->item, 1);
+			if (hold_restore(rt, slot->src, &slot->action, &slot->item, 1) != 0)
+				ruleset6_body_release(&slot->item);
 			return;
 		}
 	}
 	world = rt->leaf[slot->dst].world;
 	if (world == NULL) {
-		hold_restore(rt, slot->src, &slot->action, &slot->item, 1);
+		if (hold_restore(rt, slot->src, &slot->action, &slot->item, 1) != 0)
+			ruleset6_body_release(&slot->item);
 		return;
 	}
 	log_cell(rt, slot->src, slot->dst, 0);
@@ -1903,8 +1927,12 @@ static void do_cell(struct sim_runtime *rt, const struct cross_slot *slot, uint6
 		copy_scan(rt, slot->session);
 	close_leaf(rt, slot->dst);
 	refresh_entities(rt, slot->dst);
-	if (rc != 0)
-		hold_restore(rt, slot->src, &slot->action, &slot->item, 0);
+	if (rc != 0) {
+		if (hold_restore(rt, slot->src, &slot->action, &slot->item, 0) != 0)
+			ruleset6_body_release(&slot->item);
+		return;
+	}
+	ruleset6_body_release(&slot->item);
 }
 
 /* 1 when the command was consumed here. 0 leaves *cmd for apply.
@@ -1921,7 +1949,7 @@ static int route_cell(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 	int32_t side;
 	int32_t dist;
 	int in_range;
-	struct ruleset6_item item;
+	struct ruleset6_body item;
 	uint32_t mine;
 	int rc;
 	void *source;
@@ -1959,6 +1987,7 @@ static int route_cell(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 	if (rt->fns.use != NULL)
 		rt->fns.use(source);
 	if (rt->fns.cell_auth(source, slot, in_range, &item) != 0) {
+		ruleset6_body_release(&item);
 		rt->leaf[leaf].tick_commands++;
 		refresh_entities(rt, leaf);
 		return 1;
@@ -1969,6 +1998,7 @@ static int route_cell(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 			post_generate(rt, dst);
 			if (wait_present(rt, dst, NULL) != 0) {
 				restore_source(rt, leaf, slot, &item, 1);
+				ruleset6_body_release(&item);
 				rt->leaf[leaf].tick_commands++;
 				refresh_entities(rt, leaf);
 				return 1;
@@ -1976,6 +2006,7 @@ static int route_cell(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 		}
 		if (rt->leaf[dst].world == NULL) {
 			restore_source(rt, leaf, slot, &item, 1);
+			ruleset6_body_release(&item);
 			rt->leaf[leaf].tick_commands++;
 			refresh_entities(rt, leaf);
 			return 1;
@@ -1990,12 +2021,14 @@ static int route_cell(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 		refresh_entities(rt, dst);
 		if (rc != 0)
 			restore_source(rt, leaf, slot, &item, 0);
+		ruleset6_body_release(&item);
 		rt->leaf[leaf].tick_commands++;
 		refresh_entities(rt, leaf);
 		return 1;
 	}
 	if (hold_cell(rt, leaf, dst, session, acted, &item) != 0) {
 		restore_source(rt, leaf, slot, &item, 1);
+		ruleset6_body_release(&item);
 		rt->leaf[leaf].tick_commands++;
 		refresh_entities(rt, leaf);
 		return 1;
@@ -2338,7 +2371,7 @@ static void deny_on(struct sim_runtime *rt, uint32_t leaf, const struct proto_ac
 }
 
 static void restore_deposit(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *action,
-			    const struct ruleset6_item *item)
+			    const struct ruleset6_body *item)
 {
 	void *world;
 
@@ -2355,7 +2388,7 @@ static void restore_deposit(struct sim_runtime *rt, uint32_t leaf, const struct 
 }
 
 static int post_entity(struct sim_runtime *rt, int step, uint32_t src, uint32_t dst,
-		       const struct proto_action *action, const struct ruleset6_item *item,
+		       const struct proto_action *action, struct ruleset6_body *item,
 		       int32_t cell_x, int32_t cell_y, int32_t undo_qty, uint64_t holder,
 		       uint16_t code)
 {
@@ -2380,8 +2413,10 @@ static int post_entity(struct sim_runtime *rt, int step, uint32_t src, uint32_t 
 		rt->cross[i].src_owner = leaf_owner(rt, src);
 		if (action != NULL)
 			rt->cross[i].action = *action;
-		if (item != NULL)
+		if (item != NULL) {
 			rt->cross[i].item = *item;
+			disown_body(item);
+		}
 		pthread_mutex_unlock(&rt->mu);
 		if (step != ENT_APPLY) {
 			uint32_t exec = (step == ENT_FINISH || step == ENT_FAIL) ? src : dst;
@@ -2396,7 +2431,7 @@ static int post_entity(struct sim_runtime *rt, int step, uint32_t src, uint32_t 
 }
 
 static int apply_on_dest(struct sim_runtime *rt, uint32_t dst, const struct proto_action *action,
-			 struct ruleset6_item *item, int32_t *cell_x, int32_t *cell_y,
+			 struct ruleset6_body *item, int32_t *cell_x, int32_t *cell_y,
 			 int32_t *undo_qty, uint64_t *holder, uint16_t *code)
 {
 	void *world;
@@ -2433,7 +2468,7 @@ static void reap_dest(struct sim_runtime *rt, uint32_t dst, const struct proto_a
 }
 
 static void undo_dest(struct sim_runtime *rt, uint32_t dst, const struct proto_action *action,
-		      const struct ruleset6_item *item, int32_t cell_x, int32_t cell_y,
+		      const struct ruleset6_body *item, int32_t cell_x, int32_t cell_y,
 		      int32_t undo_qty, uint64_t holder)
 {
 	void *world = rt->leaf[dst].world;
@@ -2447,9 +2482,16 @@ static void undo_dest(struct sim_runtime *rt, uint32_t dst, const struct proto_a
 	refresh_entities(rt, dst);
 }
 
-static void do_entity(struct sim_runtime *rt, const struct cross_slot *slot)
+/* 0 transfers the pool into the crossing table. -1 leaves it here. */
+static int post_kept(struct sim_runtime *rt, int step, struct cross_slot *slot, int32_t cell_x,
+		     int32_t cell_y, int32_t undo_qty, uint64_t holder, uint16_t code)
 {
-	struct ruleset6_item item;
+	return post_entity(rt, step, slot->src, slot->dst, &slot->action, &slot->item, cell_x,
+			   cell_y, undo_qty, holder, code);
+}
+
+static void do_entity(struct sim_runtime *rt, struct cross_slot *slot)
+{
 	uint64_t holder;
 	int32_t cell_x;
 	int32_t cell_y;
@@ -2458,7 +2500,6 @@ static void do_entity(struct sim_runtime *rt, const struct cross_slot *slot)
 	void *world;
 	int rc;
 
-	item = slot->item;
 	holder = slot->holder;
 	cell_x = slot->x;
 	cell_y = slot->y;
@@ -2466,63 +2507,69 @@ static void do_entity(struct sim_runtime *rt, const struct cross_slot *slot)
 	code = slot->result_code;
 	if (slot->ent_step == ENT_APPLY) {
 		code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
-		rc = apply_on_dest(rt, slot->dst, &slot->action, &item, &cell_x, &cell_y,
+		rc = apply_on_dest(rt, slot->dst, &slot->action, &slot->item, &cell_x, &cell_y,
 				   &undo_qty, &holder, &code);
 		if (rc != 0) {
 			if (code == (uint16_t)PROTO_RESULT_OK)
 				code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
-			if (post_entity(rt, ENT_FAIL, slot->src, slot->dst, &slot->action, &item,
-					cell_x, cell_y, undo_qty, holder, code) != 0)
+			if (post_kept(rt, ENT_FAIL, slot, cell_x, cell_y, undo_qty, holder, code) !=
+			    0) {
 				say(rt, "entity refusal dropped");
+				ruleset6_body_release(&slot->item);
+			}
 			return;
 		}
-		if (post_entity(rt, ENT_FINISH, slot->src, slot->dst, &slot->action, &item, cell_x,
-				cell_y, undo_qty, holder, (uint16_t)PROTO_RESULT_OK) != 0) {
-			undo_dest(rt, slot->dst, &slot->action, &item, cell_x, cell_y, undo_qty,
-				  holder);
-			post_entity(rt, ENT_FAIL, slot->src, slot->dst, &slot->action, &item,
-				    cell_x, cell_y, undo_qty, holder,
-				    (uint16_t)PROTO_RESULT_FULL);
+		if (post_kept(rt, ENT_FINISH, slot, cell_x, cell_y, undo_qty, holder,
+			      (uint16_t)PROTO_RESULT_OK) != 0) {
+			undo_dest(rt, slot->dst, &slot->action, &slot->item, cell_x, cell_y,
+				  undo_qty, holder);
+			if (post_kept(rt, ENT_FAIL, slot, cell_x, cell_y, undo_qty, holder,
+				      (uint16_t)PROTO_RESULT_FULL) != 0)
+				ruleset6_body_release(&slot->item);
 		}
 		return;
 	}
 	if (slot->ent_step == ENT_FINISH) {
 		world = rt->leaf[slot->src].world;
 		if (world == NULL || rt->fns.entity_finish == NULL) {
-			post_entity(rt, ENT_UNDO, slot->src, slot->dst, &slot->action, &item,
-				    cell_x, cell_y, undo_qty, holder,
-				    (uint16_t)PROTO_RESULT_FULL);
+			if (post_kept(rt, ENT_UNDO, slot, cell_x, cell_y, undo_qty, holder,
+				      (uint16_t)PROTO_RESULT_FULL) != 0)
+				ruleset6_body_release(&slot->item);
 			return;
 		}
 		if (rt->fns.use != NULL)
 			rt->fns.use(world);
-		if (rt->fns.entity_finish(world, &slot->action, &item) != 0) {
-			post_entity(rt, ENT_UNDO, slot->src, slot->dst, &slot->action, &item,
-				    cell_x, cell_y, undo_qty, holder,
-				    (uint16_t)PROTO_RESULT_FULL);
+		if (rt->fns.entity_finish(world, &slot->action, &slot->item) != 0) {
+			if (post_kept(rt, ENT_UNDO, slot, cell_x, cell_y, undo_qty, holder,
+				      (uint16_t)PROTO_RESULT_FULL) != 0)
+				ruleset6_body_release(&slot->item);
 			return;
 		}
 		refresh_entities(rt, slot->src);
 		close_leaf(rt, slot->src);
-		post_entity(rt, ENT_REAP, slot->src, slot->dst, &slot->action, &item, cell_x,
-			    cell_y, undo_qty, holder, (uint16_t)PROTO_RESULT_OK);
+		if (post_kept(rt, ENT_REAP, slot, cell_x, cell_y, undo_qty, holder,
+			      (uint16_t)PROTO_RESULT_OK) != 0)
+			ruleset6_body_release(&slot->item);
 		return;
 	}
 	if (slot->ent_step == ENT_UNDO) {
-		undo_dest(rt, slot->dst, &slot->action, &item, cell_x, cell_y, undo_qty, holder);
-		post_entity(rt, ENT_FAIL, slot->src, slot->dst, &slot->action, &item, cell_x,
-			    cell_y, undo_qty, holder, (uint16_t)PROTO_RESULT_FULL);
+		undo_dest(rt, slot->dst, &slot->action, &slot->item, cell_x, cell_y, undo_qty,
+			  holder);
+		if (post_kept(rt, ENT_FAIL, slot, cell_x, cell_y, undo_qty, holder,
+			      (uint16_t)PROTO_RESULT_FULL) != 0)
+			ruleset6_body_release(&slot->item);
 		return;
 	}
 	if (slot->ent_step == ENT_FAIL) {
-		restore_deposit(rt, slot->src, &slot->action, &item);
-		deny_on(rt, slot->src, &slot->action, code != 0 ? code :
-							       (uint16_t)PROTO_RESULT_NOT_AFFORDED,
-			1);
+		restore_deposit(rt, slot->src, &slot->action, &slot->item);
+		deny_on(rt, slot->src, &slot->action,
+			code != 0 ? code : (uint16_t)PROTO_RESULT_NOT_AFFORDED, 1);
+		ruleset6_body_release(&slot->item);
 		return;
 	}
 	if (slot->ent_step == ENT_REAP)
 		reap_dest(rt, slot->dst, &slot->action);
+	ruleset6_body_release(&slot->item);
 }
 
 /* 1 when this command was consumed. Same-leaf harvest, withdraw,
@@ -2539,7 +2586,7 @@ static int route_entity(struct sim_runtime *rt, uint32_t leaf, const struct prot
 	int32_t ay;
 	uint32_t dst = leaf;
 	uint64_t holder = 0;
-	struct ruleset6_item item;
+	struct ruleset6_body item;
 	struct one_box box;
 	int boxes = 0;
 	int32_t cell_x = 0;
@@ -2606,16 +2653,21 @@ static int route_entity(struct sim_runtime *rt, uint32_t leaf, const struct prot
 	}
 	memset(&item, 0, sizeof item);
 	source = rt->leaf[leaf].world;
-	if (source == NULL)
+	if (source == NULL) {
+		ruleset6_body_release(&item);
 		return 0;
+	}
 	if (rt->fns.use != NULL)
 		rt->fns.use(source);
-	if (rt->fns.entity_auth(source, slot, 1, &item) != 0)
+	if (rt->fns.entity_auth(source, slot, 1, &item) != 0) {
+		ruleset6_body_release(&item);
 		return consumed(rt, leaf);
+	}
 	if (leaf_owner(rt, dst) != leaf_owner(rt, leaf)) {
 		if (post_entity(rt, ENT_APPLY, leaf, dst, slot, &item, 0, 0, -1, holder, 0) != 0) {
 			restore_deposit(rt, leaf, slot, &item);
 			deny_on(rt, leaf, slot, (uint16_t)PROTO_RESULT_NOT_AFFORDED, 0);
+			ruleset6_body_release(&item);
 		}
 		return consumed(rt, leaf);
 	}
@@ -2625,6 +2677,7 @@ static int route_entity(struct sim_runtime *rt, uint32_t leaf, const struct prot
 			code = (uint16_t)PROTO_RESULT_NOT_AFFORDED;
 		restore_deposit(rt, leaf, slot, &item);
 		deny_on(rt, leaf, slot, code, 0);
+		ruleset6_body_release(&item);
 		return consumed(rt, leaf);
 	}
 	if (rt->fns.use != NULL)
@@ -2633,9 +2686,11 @@ static int route_entity(struct sim_runtime *rt, uint32_t leaf, const struct prot
 		undo_dest(rt, dst, slot, &item, cell_x, cell_y, undo_qty, holder);
 		restore_deposit(rt, leaf, slot, &item);
 		deny_on(rt, leaf, slot, (uint16_t)PROTO_RESULT_FULL, 0);
+		ruleset6_body_release(&item);
 		return consumed(rt, leaf);
 	}
 	reap_dest(rt, dst, slot);
+	ruleset6_body_release(&item);
 	return consumed(rt, leaf);
 }
 
@@ -2825,6 +2880,7 @@ static int apply_outgoing(struct sim_runtime *rt, uint32_t leaf, const struct pr
 		if (!hold_close)
 			close_leaf(rt, leaf);
 		ruleset6_cross_clear(world);
+		ruleset6_body_release(&body);
 		return hold_close ? -1 : 1;
 	}
 	if (rt->fns.note_crossed != NULL)
@@ -3222,6 +3278,8 @@ static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t n
 			    (rt->cross[c].kind == CROSS_ENTITY &&
 			     rt->cross[c].ent_step != ENT_APPLY)) {
 				slot = rt->cross[c];
+				disown_body(&rt->cross[c].body);
+				disown_body(&rt->cross[c].item);
 				rt->cross[c].state = CROSS_EMPTY;
 				found = 1;
 				break;
@@ -3252,13 +3310,20 @@ static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t n
 			if (phase != 1u)
 				continue;
 			slot = rt->cross[c];
+			disown_body(&rt->cross[c].body);
+			disown_body(&rt->cross[c].item);
 			rt->cross[c].state = CROSS_EMPTY;
 			found = 1;
 			break;
 		}
 		pthread_mutex_unlock(&rt->mu);
-		if (!found || __atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE))
+		if (!found)
 			break;
+		if (__atomic_load_n(&rt->stop, __ATOMIC_ACQUIRE)) {
+			ruleset6_body_release(&slot.body);
+			ruleset6_body_release(&slot.item);
+			break;
+		}
 		if (slot.kind == CROSS_RESTORE)
 			do_restore(rt, &slot);
 		else if (slot.kind == CROSS_CELL)
@@ -3266,8 +3331,13 @@ static void run_arrival(struct sim_runtime *rt, const uint32_t *snap, uint32_t n
 		else if (slot.kind == CROSS_ENTITY)
 			do_entity(rt, &slot);
 		else if (do_attach(rt, slot.src, slot.dst, slot.x, slot.y, slot.back_x, slot.back_y,
-				   &slot.body, 0, slot.src_owner, phase) != 0)
+				   &slot.body, 0, slot.src_owner, phase) != 0) {
+			ruleset6_body_release(&slot.body);
+			ruleset6_body_release(&slot.item);
 			continue;
+		}
+		ruleset6_body_release(&slot.body);
+		ruleset6_body_release(&slot.item);
 	}
 }
 
@@ -4049,6 +4119,10 @@ void sim_runtime_shutdown(struct sim_runtime *rt)
 	for (i = 0; i < (uint32_t)rt->workers_on; i++)
 		pthread_join(rt->worker[i], NULL);
 	rt->workers_on = 0;
+	for (i = 0; i < SIM_CROSS_CAP; i++) {
+		ruleset6_body_release(&rt->cross[i].body);
+		ruleset6_body_release(&rt->cross[i].item);
+	}
 	if (rt->generate_on) {
 		pthread_join(rt->generate_thr, NULL);
 		rt->generate_on = 0;
