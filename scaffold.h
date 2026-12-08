@@ -231,6 +231,9 @@ int sim_test_flags(struct sim_runtime *rt, uint32_t leaf, uint32_t *flags);
 int sim_test_sequence(struct sim_runtime *rt, uint32_t leaf, uint32_t *sequence);
 int sim_test_result_is(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor,
 		       uint16_t code);
+/* 1 when that seq and actor have an OK row. Copies its resume token. */
+int sim_test_result_token(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor,
+			  char *token, size_t cap);
 int sim_test_kind_at(struct sim_runtime *rt, uint32_t leaf, uint32_t designation, int32_t x,
 		     int32_t y, uint64_t *object_id);
 int sim_test_carried(struct sim_runtime *rt, uint32_t leaf, uint32_t designation);

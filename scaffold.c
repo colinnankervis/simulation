@@ -4,6 +4,7 @@
  */
 
 #include "scaffold.h"
+#include "world_step.h"
 
 #include "view/view.h"
 
@@ -2668,6 +2669,269 @@ static int player_object_leaf(struct sim_runtime *rt, uint64_t actor, uint32_t *
 	return 0;
 }
 
+/* A stable foreign image. Water, mountain, a missing cell, a failed
+ * seqlock, or another positioned body closes the cell.
+ */
+static int published_enterable(struct sim_runtime *rt, uint32_t leaf, int32_t x, int32_t y)
+{
+	const struct proto_scaffold_mem_hdr *hdr;
+	int32_t side;
+	uint32_t attempt;
+
+	if (rt->base == NULL || rt->dir == NULL || leaf >= SIM_LEAVES)
+		return 0;
+	hdr = rt->base;
+	if (hdr->side == 0 || hdr->side > 32767u)
+		return 0;
+	side = (int32_t)hdr->side;
+	if (x < 0 || y < 0 || x >= side || y >= side)
+		return 0;
+	for (attempt = 0; attempt < 8u; attempt++) {
+		struct proto_scaffold_leaf *dir = &rt->dir[leaf];
+		uint32_t seq = __atomic_load_n(&dir->sequence, __ATOMIC_ACQUIRE);
+		uint32_t front;
+		const struct proto_map6_chunk *chunk;
+		const struct proto_map6_cell *cells;
+		const struct proto_map_object *objs;
+		struct proto_map6_cell cell;
+		uint32_t nobj;
+		uint32_t i;
+		size_t off;
+		int blocked = 0;
+		int closed = 0;
+
+		if ((seq & 1u) != 0)
+			continue;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&dir->present, __ATOMIC_ACQUIRE) != 1u)
+			return 0;
+		front = dir->front;
+		if (front >= PROTO_SCAFFOLD_COPIES)
+			continue;
+		chunk = proto_scaffold_image(rt->base, leaf, front);
+		if (chunk->magic != PROTO_MAP6_MAGIC ||
+		    chunk->cell_count != (uint32_t)side * (uint32_t)side)
+			return 0;
+		off = sizeof *chunk;
+		if (off + (size_t)chunk->cell_count * sizeof *cells > rt->stride)
+			return 0;
+		cells = (const struct proto_map6_cell *)((const unsigned char *)chunk + off);
+		cell = cells[(uint32_t)y * (uint32_t)side + (uint32_t)x];
+		if (cell.x != x || cell.y != y)
+			continue;
+		if (cell.terrain_id == 0 || cell.terrain_id == PROTO_TERRAIN_WATER ||
+		    cell.terrain_id == PROTO_TERRAIN_MOUNTAIN)
+			closed = 1;
+		nobj = chunk->object_count;
+		if (nobj > PROTO_MAP6_OBJECT_CAP)
+			nobj = PROTO_MAP6_OBJECT_CAP;
+		off = sizeof *chunk + (size_t)chunk->cell_count * sizeof *cells;
+		if (off + (size_t)PROTO_MAP6_OBJECT_CAP * sizeof *objs > rt->stride)
+			return 0;
+		objs = (const struct proto_map_object *)((const unsigned char *)chunk + off);
+		for (i = 0; i < nobj; i++) {
+			if ((objs[i].flags & (uint32_t)PROTO_OBJECT_CARRIED) != 0)
+				continue;
+			if (objs[i].x == x && objs[i].y == y)
+				blocked = 1;
+		}
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&dir->sequence, __ATOMIC_ACQUIRE) != seq)
+			continue;
+		if (closed || blocked)
+			return 0;
+		return 1;
+	}
+	return 0;
+}
+
+struct move_walk {
+	struct sim_runtime *rt;
+	uint32_t body_leaf;
+	uint64_t mover;
+	void *body_world;
+};
+
+static int move_leaf_present(void *ud, uint32_t leaf)
+{
+	struct move_walk *walk = ud;
+
+	if (walk == NULL || walk->rt == NULL || leaf >= SIM_LEAVES)
+		return 0;
+	return walk->rt->leaf[leaf].present && walk->rt->leaf[leaf].world != NULL;
+}
+
+static int move_enterable(void *ud, uint32_t leaf, int32_t x, int32_t y)
+{
+	struct move_walk *walk = ud;
+	int ok;
+
+	if (walk == NULL || walk->rt == NULL || leaf >= SIM_LEAVES)
+		return 0;
+	if (leaf_owner(walk->rt, leaf) == tls_worker && walk->rt->leaf[leaf].world != NULL) {
+		uint64_t mover = leaf == walk->body_leaf ? walk->mover : 0;
+
+		ok = ruleset6_enterable(walk->rt->leaf[leaf].world, mover, x, y);
+		if (walk->rt->fns.use != NULL && walk->body_world != NULL)
+			walk->rt->fns.use(walk->body_world);
+		return ok;
+	}
+	return published_enterable(walk->rt, leaf, x, y);
+}
+
+/* 0 stays on this leaf. 1 the outgoing step was handled. -1 the
+ * detach, attach, or hold failed and nothing was recorded.
+ * hold_close 0 keeps the raw cardinal's silent failure. hold_close 1
+ * leaves the publishing close to the caller.
+ */
+static int apply_outgoing(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot,
+			  int32_t x, int32_t y, uint64_t object_id, int hold_close)
+{
+	int32_t nx;
+	int32_t ny;
+	uint32_t dst = leaf;
+	struct ruleset6_body body;
+	void *world = rt->leaf[leaf].world;
+	uint32_t mine;
+
+	if (!step_out(slot->action_id, x, y, leaf, &nx, &ny, &dst))
+		return 0;
+	mine = leaf_owner(rt, leaf);
+	if (rt->fns.detach == NULL || rt->fns.attach == NULL)
+		return hold_close ? -1 : 1;
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	memset(&body, 0, sizeof body);
+	if (rt->fns.detach(world, object_id, &body) != 0)
+		return hold_close ? -1 : 1;
+	rt->leaf[leaf].tick_commands++;
+	refresh_entities(rt, leaf);
+	if (leaf_owner(rt, dst) == mine) {
+		if (do_attach(rt, leaf, dst, nx, ny, x, y, &body, 1, mine,
+			      __atomic_load_n(&rt->dir[leaf].phase, __ATOMIC_ACQUIRE)) != 0) {
+			if (!hold_close)
+				close_leaf(rt, leaf);
+			return hold_close ? -1 : 1;
+		}
+		if (rt->fns.note_crossed != NULL)
+			rt->fns.note_crossed(world, slot);
+		return 1;
+	}
+	if (hold_cross(rt, leaf, dst, nx, ny, x, y, mine, &body) != 0) {
+		if (rt->fns.use != NULL)
+			rt->fns.use(world);
+		rt->fns.attach(world, &body, x, y);
+		refresh_entities(rt, leaf);
+		if (!hold_close)
+			close_leaf(rt, leaf);
+		ruleset6_cross_clear(world);
+		return hold_close ? -1 : 1;
+	}
+	if (rt->fns.note_crossed != NULL)
+		rt->fns.note_crossed(world, slot);
+	return 1;
+}
+
+static void finish_move(struct sim_runtime *rt, uint32_t leaf, void *world,
+			const struct proto_action *slot, const uint8_t *bytes, uint32_t nbytes,
+			uint16_t code)
+{
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	ruleset6_capability_finish(world, slot, bytes, nbytes, code);
+	rt->leaf[leaf].tick_commands++;
+	refresh_entities(rt, leaf);
+}
+
+static void apply_move_to(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot,
+			  const uint8_t *bytes, uint32_t nbytes, int32_t x, int32_t y,
+			  uint64_t object_id, uint64_t target)
+{
+	const struct proto_scaffold_mem_hdr *hdr = rt->base;
+	struct world_step_query query;
+	struct move_walk walk;
+	struct proto_action walked;
+	void *world = rt->leaf[leaf].world;
+	uint32_t goal_leaf = 0;
+	int32_t gx = 0;
+	int32_t gy = 0;
+	int32_t side;
+	int32_t wide;
+	int32_t body_wx;
+	int32_t body_wy;
+	int32_t goal_wx;
+	int32_t goal_wy;
+	uint16_t cardinal = 0;
+	int step;
+	int out;
+
+	if (entity_home(rt, target, &goal_leaf) != 0 || goal_leaf >= SIM_LEAVES ||
+	    !rt->leaf[goal_leaf].present || rt->leaf[goal_leaf].world == NULL ||
+	    pin_id(rt, goal_leaf, target, &gx, &gy) != 0 || hdr == NULL || hdr->side == 0 ||
+	    hdr->leaves_wide == 0) {
+		finish_move(rt, leaf, world, slot, bytes, nbytes, (uint16_t)PROTO_RESULT_NO_TARGET);
+		return;
+	}
+	side = (int32_t)hdr->side;
+	wide = (int32_t)hdr->leaves_wide;
+	body_wx = (int32_t)(leaf % (uint32_t)wide) * side + x;
+	body_wy = (int32_t)(leaf / (uint32_t)wide) * side + y;
+	goal_wx = (int32_t)(goal_leaf % (uint32_t)wide) * side + gx;
+	goal_wy = (int32_t)(goal_leaf / (uint32_t)wide) * side + gy;
+	memset(&walk, 0, sizeof walk);
+	walk.rt = rt;
+	walk.body_leaf = leaf;
+	walk.mover = object_id;
+	walk.body_world = world;
+	memset(&query, 0, sizeof query);
+	query.leaf_present = move_leaf_present;
+	query.enterable = move_enterable;
+	query.ud = &walk;
+	query.side = side;
+	query.wide = wide;
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	step = world_step(&query, body_wx, body_wy, goal_wx, goal_wy, &cardinal);
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	if (step == 1) {
+		finish_move(rt, leaf, world, slot, bytes, nbytes, (uint16_t)PROTO_RESULT_OK);
+		return;
+	}
+	if (step != 0) {
+		finish_move(rt, leaf, world, slot, bytes, nbytes,
+			    (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		return;
+	}
+	if (ruleset6_capability_cardinal(slot, bytes, nbytes, cardinal, &walked) != 0) {
+		finish_move(rt, leaf, world, slot, bytes, nbytes,
+			    (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		return;
+	}
+	out = apply_outgoing(rt, leaf, &walked, x, y, object_id, 1);
+	if (out < 0) {
+		ruleset6_capability_finish(world, slot, bytes, nbytes,
+					   (uint16_t)PROTO_RESULT_NOT_AFFORDED);
+		close_leaf(rt, leaf);
+		return;
+	}
+	if (out > 0)
+		return;
+	if (rt->fns.use != NULL)
+		rt->fns.use(world);
+	rt->fns.apply(world, &walked);
+	rt->leaf[leaf].tick_commands++;
+	{
+		int32_t nx = 0;
+		int32_t ny = 0;
+		uint64_t id = 0;
+
+		if (locate_actor(rt, world, slot->actor_id, &nx, &ny, &id) == 0)
+			post_reach(rt, leaf, nx, ny);
+	}
+	refresh_entities(rt, leaf);
+}
+
 static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_action *slot,
 		      int session, uint64_t *waited)
 {
@@ -2749,47 +3013,9 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 		if (locate_actor(rt, world, slot->actor_id, &x, &y, &object_id) != 0)
 			return;
 	}
-	if (is_step(slot->action_id)) {
-		int32_t nx;
-		int32_t ny;
-		uint32_t dst = leaf;
-		struct ruleset6_body body;
-
-		if (step_out(slot->action_id, x, y, leaf, &nx, &ny, &dst)) {
-			uint32_t mine = leaf_owner(rt, leaf);
-
-			if (rt->fns.detach == NULL || rt->fns.attach == NULL)
-				return;
-			if (rt->fns.use != NULL)
-				rt->fns.use(world);
-			memset(&body, 0, sizeof body);
-			if (rt->fns.detach(world, object_id, &body) != 0)
-				return;
-			rt->leaf[leaf].tick_commands++;
-			refresh_entities(rt, leaf);
-			if (leaf_owner(rt, dst) == mine) {
-				if (do_attach(rt, leaf, dst, nx, ny, x, y, &body, 1, mine,
-					      __atomic_load_n(&rt->dir[leaf].phase,
-							      __ATOMIC_ACQUIRE)) != 0)
-					close_leaf(rt, leaf);
-				else if (rt->fns.note_crossed != NULL)
-					rt->fns.note_crossed(world, slot);
-			} else if (hold_cross(rt, leaf, dst, nx, ny, x, y, mine, &body) != 0) {
-				if (rt->fns.use != NULL)
-					rt->fns.use(world);
-				rt->fns.attach(world, &body, x, y);
-				refresh_entities(rt, leaf);
-				close_leaf(rt, leaf);
-				ruleset6_cross_clear(world);
-			} else if (rt->fns.note_crossed != NULL) {
-				/* The wave-end close publishes this OK. A close
-				 * here would publish again with an empty list.
-				 */
-				rt->fns.note_crossed(world, slot);
-			}
-			return;
-		}
-	}
+	if (is_step(slot->action_id) &&
+	    apply_outgoing(rt, leaf, slot, x, y, object_id, 0) != 0)
+		return;
 	if (route_cell(rt, leaf, slot, session, x, y, &acted, &slot))
 		return;
 	if (route_entity(rt, leaf, slot, x, y))
@@ -2804,10 +3030,24 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 			pthread_mutex_unlock(&s->mu);
 		}
 	}
-	/* Harvest and deposit in a capability use the same route as
-	 * the raw verb. A same-leaf target falls through and the
-	 * local apply records it. Move and a refusal stay local.
+	/* A move-to is one cardinal chosen on the torus. Harvest and
+	 * deposit still use the raw verb route.
 	 */
+	if (have_cap) {
+		uint64_t target = 0;
+		int mv = ruleset6_capability_move(world, slot, cap.bytes, cap.nbytes, &target);
+
+		if (mv == 2) {
+			rt->leaf[leaf].tick_commands++;
+			refresh_entities(rt, leaf);
+			return;
+		}
+		if (mv == 0) {
+			apply_move_to(rt, leaf, slot, cap.bytes, cap.nbytes, x, y, object_id,
+				      target);
+			return;
+		}
+	}
 	if (have_cap && rt->fns.capability_verb != NULL) {
 		struct proto_action verb;
 
@@ -4175,6 +4415,52 @@ int sim_test_result_is(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint
 		if (results[i].seq == seq && results[i].actor_id == actor &&
 		    results[i].result_code == code)
 			return 1;
+	}
+	return 0;
+}
+
+int sim_test_result_token(struct sim_runtime *rt, uint32_t leaf, uint64_t seq, uint64_t actor,
+			  char *token, size_t cap)
+{
+	const unsigned char *image;
+	const struct proto_map6_chunk *chunk;
+	const struct proto_map6_tail *tail;
+	const struct proto_map6_pub *pubs;
+	const struct proto_map6_result *results;
+	size_t off;
+	size_t need;
+	uint32_t i;
+
+	chunk = live_chunk(rt, leaf);
+	if (chunk == NULL || token == NULL || cap < 2)
+		return 0;
+	image = (const unsigned char *)chunk;
+	off = sizeof *chunk + (size_t)chunk->cell_count * sizeof(struct proto_map6_cell) +
+	      (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map_object);
+	need = off + sizeof *tail + (size_t)PROTO_MAP6_OBJECT_CAP * sizeof(struct proto_map6_pub) +
+	       (size_t)PROTO_MAP6_RESULT_CAP * sizeof(struct proto_map6_result);
+	if (rt->leaf[leaf].image_bytes != 0 && need > rt->leaf[leaf].image_bytes)
+		return 0;
+	tail = (const struct proto_map6_tail *)(image + off);
+	if (tail->result_count > PROTO_MAP6_RESULT_CAP)
+		return 0;
+	pubs = (const struct proto_map6_pub *)(tail + 1);
+	results = (const struct proto_map6_result *)(pubs + PROTO_MAP6_OBJECT_CAP);
+	for (i = 0; i < tail->result_count; i++) {
+		uint16_t n;
+
+		if (results[i].seq != seq || results[i].actor_id != actor ||
+		    results[i].result_code != (uint16_t)PROTO_RESULT_OK)
+			continue;
+		n = results[i].token_len;
+		if (n > PROTO_RESUME_TOKEN_MAX)
+			n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+		if ((size_t)n + 1u > cap)
+			return 0;
+		if (n != 0)
+			memcpy(token, results[i].resume_token, n);
+		token[n] = '\0';
+		return 1;
 	}
 	return 0;
 }
