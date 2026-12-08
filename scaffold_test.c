@@ -2269,6 +2269,9 @@ static void test_world_move(int water)
 	uint32_t baked[2] = {0u, 3u};
 	uint64_t seq = 2;
 	uint64_t hall = 0;
+	uint64_t bag = 0;
+	uint64_t meat = 0;
+	uint64_t passenger = PROTO_PLAYER_OBJECT_BASE + 43ull;
 	uint32_t i;
 	int n;
 	int pn;
@@ -2314,6 +2317,23 @@ static void test_world_move(int water)
 	}
 	region->session[0].enter.spawn_len = (uint16_t)pn;
 	memcpy(region->session[0].enter.spawn, placed, (size_t)pn);
+	if (!water) {
+		char born[16];
+		int bn;
+
+		bn = snprintf(born, sizeof born, "x:0 y:11");
+		if (bn < 0 || (size_t)bn >= sizeof born) {
+			fail("passenger spawn text");
+			close(queue_fd);
+			close(scaffold_fd);
+			return;
+		}
+		region->session[1].enter.actor_id = 43;
+		region->session[1].enter.reserved0 = 0;
+		region->session[1].enter.spawn_len = (uint16_t)bn;
+		memcpy(region->session[1].enter.spawn, born, (size_t)bn);
+		region->session[1].queue.session_id = 43;
+	}
 	cfg.store_dir = dir;
 	cfg.scaffold_fd = scaffold_fd;
 	cfg.queue_fd = queue_fd;
@@ -2349,6 +2369,77 @@ static void test_world_move(int water)
 			show_result(rt, 3, seq);
 			show_result(rt, 0, seq);
 			fail("water paint records OK on leaf 3");
+			goto out;
+		}
+		seq++;
+	}
+	if (!water) {
+		struct proto_action born;
+		uint32_t leaf = 0;
+		int32_t px = 0;
+		int32_t py = 0;
+
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 1, 10, RULESET6_KIND_BAG,
+			 "create the bag");
+		if (!wait_kind(rt, 0, RULESET6_KIND_BAG, 1, 10, &bag) || bag == 0) {
+			fail("bag is leaf 0 local (1,10)");
+			goto out;
+		}
+		seq++;
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_CREATE, 1, 11, RULESET6_KIND_MEAT,
+			 "create the meat");
+		if (!wait_kind(rt, 0, RULESET6_KIND_MEAT, 1, 11, &meat) || meat == 0) {
+			fail("meat is leaf 0 local (1,11)");
+			goto out;
+		}
+		seq++;
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, meat, "pick up the meat");
+		if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK) ||
+		    !pack_holds(rt, 0, 42, meat)) {
+			show_result(rt, 0, seq);
+			fail("meat is in the game-master pack");
+			goto out;
+		}
+		seq++;
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_DEPOSIT, 0, 0, meat,
+			 "deposit the meat into the bag");
+		if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK) ||
+		    !pack_holds(rt, 0, proto_cargo_container_key(bag), meat)) {
+			show_result(rt, 0, seq);
+			fail("meat is in the bag");
+			goto out;
+		}
+		seq++;
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, bag, "pick up the bag");
+		if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK) ||
+		    !pack_holds(rt, 0, 42, bag)) {
+			show_result(rt, 0, seq);
+			fail("bag is in the game-master pack");
+			goto out;
+		}
+		seq++;
+		memset(&born, 0, sizeof born);
+		born.actor_id = 43;
+		born.action_id = (uint16_t)PROTO_ACTION_ENTER;
+		born.seq = seq;
+		expect(sim_test_push(rt, 0, &born) == 0, "push passenger ENTER");
+		deadline = now_ms() + 10000;
+		while (now_ms() < deadline &&
+		       (sim_runtime_find_actor(rt, 43, &leaf, &px, &py) != 0 || leaf != 0u ||
+			px != 0 || py != 11))
+			usleep(20000);
+		if (sim_runtime_find_actor(rt, 43, &leaf, &px, &py) != 0 || leaf != 0u || px != 0 ||
+		    py != 11) {
+			fail("passenger ENTER lands at leaf 0 local (0,11)");
+			goto out;
+		}
+		seq++;
+		push_cmd(rt, 0, seq, (uint16_t)PROTO_ACTION_PICKUP, 0, 0, passenger,
+			 "pick up the passenger");
+		if (!wait_code(rt, 0, seq, (uint16_t)PROTO_RESULT_OK) ||
+		    !pack_holds(rt, 0, 42, passenger)) {
+			show_result(rt, 0, seq);
+			fail("passenger is in the game-master pack");
 			goto out;
 		}
 		seq++;
@@ -2400,6 +2491,32 @@ static void test_world_move(int water)
 			       "destination publishes that agent version");
 		}
 		{
+			uint64_t slot0 = 0;
+			uint64_t held = 0;
+			uint32_t found = SIM_LEAVES;
+			uint32_t kind = 0;
+
+			expect(sim_test_entity_leaf(rt, bag, &found) == 0 && found == 3u,
+			       "the bag names leaf 3");
+			found = SIM_LEAVES;
+			expect(sim_test_entity_leaf(rt, meat, &found) == 0 && found == 3u,
+			       "the meat names leaf 3");
+			expect(sim_test_pack_at(rt, 3, 42, 0, &slot0, &kind) == 1 && slot0 == bag &&
+				       kind == RULESET6_KIND_BAG,
+			       "the walker's first pack entry is the bag");
+			expect(pack_holds(rt, 3, 42, passenger),
+			       "the walker still carries the passenger");
+			expect(sim_test_pack_at(rt, 3, proto_cargo_container_key(bag), 0, &held,
+						&kind) == 1 &&
+				       held == meat && kind == RULESET6_KIND_MEAT,
+			       "the bag still holds the meat");
+			expect(sim_test_carried(rt, 3, RULESET6_KIND_PLAYER),
+			       "the passenger is carried on leaf 3");
+			found = SIM_LEAVES;
+			expect(sim_test_entity_leaf(rt, passenger, &found) == 0 && found == 3u,
+			       "the passenger names leaf 3");
+		}
+		{
 			uint32_t found = SIM_LEAVES;
 			uint64_t rejoin = seq + 1u;
 
@@ -2417,6 +2534,41 @@ static void test_world_move(int water)
 						    &found) == 0 &&
 				       found == 3u,
 			       "directory still names leaf 3");
+		}
+		{
+			struct proto_action slot;
+			uint64_t rejoin = seq + 2u;
+			uint32_t found = SIM_LEAVES;
+			uint32_t leaf = 0;
+			int32_t px = 0;
+			int32_t py = 0;
+
+			region->session[1].enter.have_spawn = 0;
+			region->session[1].enter.spawn_len = 0;
+			memset(region->session[1].enter.spawn, 0,
+			       sizeof region->session[1].enter.spawn);
+			memset(&slot, 0, sizeof slot);
+			slot.actor_id = 43;
+			slot.action_id = (uint16_t)PROTO_ACTION_ENTER;
+			slot.seq = rejoin;
+			expect(sim_test_push(rt, 0, &slot) == 0,
+			       "push empty ENTER for the passenger");
+			deadline = now_ms() + 10000;
+			while (now_ms() < deadline &&
+			       !sim_test_result_is(rt, 3, rejoin, 43, (uint16_t)PROTO_RESULT_OK))
+				usleep(20000);
+			expect(sim_test_result_is(rt, 3, rejoin, 43, (uint16_t)PROTO_RESULT_OK),
+			       "empty ENTER for the passenger records OK on leaf 3");
+			expect(actor_at(rt, 3, (int32_t)SIM_SIDE - 1, 10),
+			       "the walker stays on leaf 3");
+			expect(sim_runtime_find_actor(rt, 43, &leaf, &px, &py) != 0,
+			       "the passenger has no second standing body");
+			expect(pack_holds(rt, 3, 42, passenger),
+			       "the passenger stays in the pack");
+			expect(sim_test_carried(rt, 3, RULESET6_KIND_PLAYER),
+			       "the passenger stays carried");
+			expect(sim_test_entity_leaf(rt, passenger, &found) == 0 && found == 3u,
+			       "the passenger directory row stays on leaf 3");
 		}
 	}
 out:
