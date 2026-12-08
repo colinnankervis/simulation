@@ -2956,13 +2956,14 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 			pthread_mutex_unlock(&s->mu);
 		}
 	}
-	/* A suggestion is a plant. An account that already has a body
-	 * is applied on that leaf and is not moved. The session annex
-	 * stays as communication wrote it. entered is the copy the
-	 * ruleset sees.
+	/* The directory names the leaf that holds this account.
+	 * A row is a join: the command is applied there, and a
+	 * suggestion does not move the body. The session annex
+	 * stays as communication wrote it. entered is the copy
+	 * the ruleset sees. A suggestion plants only when the
+	 * directory has no row.
 	 */
-	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER && have_enter &&
-	    entered.have_spawn != 0) {
+	if (slot->action_id == (uint16_t)PROTO_ACTION_ENTER && have_enter) {
 		uint32_t home = 0;
 
 		if (player_object_leaf(rt, slot->actor_id, &home) == 0) {
@@ -2972,7 +2973,7 @@ static void apply_one(struct sim_runtime *rt, uint32_t leaf, const struct proto_
 			}
 			entered.have_spawn = 0;
 			spawn_kept = 1;
-		} else {
+		} else if (entered.have_spawn != 0) {
 			uint32_t dest = 0;
 			int32_t lx = 0;
 			int32_t ly = 0;
