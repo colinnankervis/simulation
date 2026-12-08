@@ -245,15 +245,18 @@ name `player`, and stores the account component, including an
 empty inventory. Communication posts an ENTER whose spawn length
 is 0 on leaf 0, including one that carries a world suggestion.
 The worker copies `session.enter` under the session mutex when
-the dequeued slot is ENTER. `have_spawn` 1 and no existing body
-wraps `world_x` and `world_y` onto the 800 square and applies the
+the dequeued slot is ENTER. That copy is checked against the
+entity directory before any plant. A row applies the command on
+that body's leaf and clears `have_spawn` on the copy, so a
+suggestion does not move the body. The session annex is left
+unchanged for the hop. `have_spawn` 1 and no directory row wraps
+`world_x` and `world_y` onto the 800 square and applies the
 command on that leaf. The copy then holds the local string
-`x:<int> y:<int>`, and `have_spawn` is clear on that copy. The
-session annex is left unchanged for the hop. An account that
-already has a body is applied on that body's leaf and is not
-moved. A spawn length of 0 and no suggestion uses the first
-enterable cell of leaf 0. A spawn length above 0 with
-`have_spawn` clear stays on the leaf the command was admitted on.
+`x:<int> y:<int>`, and `have_spawn` is clear on that copy. A
+spawn length of 0 and no suggestion uses the first enterable
+cell of leaf 0 when the directory has no row. A spawn length
+above 0 with `have_spawn` clear stays on the leaf the command
+was admitted on.
 The string is exactly `x:<int> y:<int>`, one space, an optional
 minus, and no trailing bytes. A parse failure, a missing cell,
 water, mountain, or an occupied cell uses the first enterable

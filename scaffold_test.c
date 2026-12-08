@@ -2399,6 +2399,25 @@ static void test_world_move(int water)
 			expect(sim_test_pub_agent(rt, 3, 42, &published) == 1 && published == stamped,
 			       "destination publishes that agent version");
 		}
+		{
+			uint32_t found = SIM_LEAVES;
+			uint64_t rejoin = seq + 1u;
+
+			region->session[0].enter.have_spawn = 0;
+			region->session[0].enter.spawn_len = 0;
+			memset(region->session[0].enter.spawn, 0,
+			       sizeof region->session[0].enter.spawn);
+			push_cmd(rt, 0, rejoin, (uint16_t)PROTO_ACTION_ENTER, 0, 0, 0,
+				 "push empty ENTER after the cross");
+			expect(wait_code(rt, 3, rejoin, (uint16_t)PROTO_RESULT_OK),
+			       "empty ENTER records OK on leaf 3");
+			expect(actor_at(rt, 3, (int32_t)SIM_SIDE - 1, 10),
+			       "empty ENTER keeps the body on leaf 3");
+			expect(sim_test_entity_leaf(rt, PROTO_PLAYER_OBJECT_BASE + 42ull,
+						    &found) == 0 &&
+				       found == 3u,
+			       "directory still names leaf 3");
+		}
 	}
 out:
 	if (rt != NULL)
