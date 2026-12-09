@@ -257,6 +257,14 @@ static void note(const char *fmt, ...)
 	va_end(ap);
 }
 
+/* say() and the store loader pass a finished line. note() is a
+ * printf format and does not add the newline.
+ */
+static void runtime_note(const char *line)
+{
+	note("%s\n", line);
+}
+
 static void usage(void)
 {
 	note(
@@ -1301,6 +1309,7 @@ int main(int argc, char **argv)
 	if (trace_config)
 		filter_mode = SIM_TRACE_ALL;
 	ruleset6_set_log(enqueue_event);
+	ruleset6_set_note(runtime_note);
 	ruleset6_set_trace(trace_config);
 	if (mysql_library_init(0, NULL, NULL) != 0) {
 		note("mysql init failed\n");
@@ -1336,6 +1345,7 @@ int main(int argc, char **argv)
 	cfg.flush_on = flush_mode == FLUSH_ON;
 	fill_fns(&cfg.fns);
 	cfg.admin = admin_bridge;
+	cfg.note = runtime_note;
 	runtime = sim_runtime_open(&cfg);
 	if (runtime == NULL) {
 		note("scaffold open failed\n");
