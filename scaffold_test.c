@@ -2198,6 +2198,10 @@ static void test_world_step_pure(void)
 	expect_step(&query, 0, 0, 799, 799, 1, 0, "torus corner is already adjacent");
 	expect_step(&query, 10, 10, 12, 12, 0, (uint16_t)PROTO_ACTION_W,
 		    "equal cross-track keeps north");
+	block_cell(&paint, 0, 11, 10);
+	expect_step(&query, 10, 10, 14, 10, 0, (uint16_t)PROTO_ACTION_S,
+		    "blocked east keeps right");
+	paint.nblock = 0;
 	expect_step(&query, 10, 10, 14, 12, 0, (uint16_t)PROTO_ACTION_D,
 		    "smaller cross-track keeps east");
 

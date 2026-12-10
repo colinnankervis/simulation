@@ -1,7 +1,8 @@
 /* Shortest cardinal on the torus. Distances grow backward from the
  * Chebyshev ring around the goal, and the search stops at the body.
  * The kept step matches cap_toward: smaller cross-track, then smaller
- * span, then north, west, south, east.
+ * span, then the right-hand side of the goal heading, then the left,
+ * then north, west, south, east.
  */
 #include "world_step.h"
 
@@ -497,6 +498,46 @@ static int stored_dist(const struct search *s, uint32_t leaf, int32_t lx, int32_
 	return 0;
 }
 
+/* Indices match north, west, south, east. Heading is the longer axis.
+ * |line_x| >= |line_y| is east or west. Right of east is south, of west
+ * is north, of north is east, of south is west. A tied candidate yields
+ * to the right-hand cardinal, then the left, then the earlier scan.
+ */
+static int keep_right_replaces(int cand, int best, int32_t line_x, int32_t line_y)
+{
+	int32_t ax = line_x < 0 ? -line_x : line_x;
+	int32_t ay = line_y < 0 ? -line_y : line_y;
+	int right;
+	int left;
+
+	if (best < 0)
+		return 1;
+	if (ax == 0 && ay == 0)
+		return 0;
+	if (ax >= ay) {
+		if (line_x >= 0) {
+			right = 2;
+			left = 0;
+		} else {
+			right = 0;
+			left = 2;
+		}
+	} else if (line_y >= 0) {
+		right = 3;
+		left = 1;
+	} else {
+		right = 1;
+		left = 3;
+	}
+	if (cand == right)
+		return 1;
+	if (best == right)
+		return 0;
+	if (cand == left)
+		return 1;
+	return 0;
+}
+
 static int pick_step(const struct search *s, int32_t goal_x, int32_t goal_y, int32_t body_dist,
 		     uint16_t *action)
 {
@@ -528,7 +569,9 @@ static int pick_step(const struct search *s, int32_t goal_x, int32_t goal_y, int
 			cross = -cross;
 		span = step_dx[dir] != 0 ? (line_x < 0 ? -(int64_t)line_x : (int64_t)line_x)
 					 : (line_y < 0 ? -(int64_t)line_y : (int64_t)line_y);
-		if (best < 0 || cross < best_cross || (cross == best_cross && span < best_span)) {
+		if (best < 0 || cross < best_cross || (cross == best_cross && span < best_span) ||
+		    (cross == best_cross && span == best_span &&
+		     keep_right_replaces(dir, best, line_x, line_y))) {
 			best = dir;
 			best_cross = cross;
 			best_span = span;
